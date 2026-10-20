@@ -1,3 +1,4 @@
+mod adjust;
 mod animenc;
 mod app;
 mod engine;
@@ -108,8 +109,13 @@ fn cli(args: &[String]) -> Result<()> {
         eprintln!("Stopping…");
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
     });
-    let items: Vec<_> = files.into_iter().enumerate().collect();
-    let names: Vec<_> = items.iter().map(|(_, p)| p.display().to_string()).collect();
+    let names: Vec<_> = files.iter().map(|p| p.display().to_string()).collect();
+    let edits = std::sync::Arc::new(adjust::Edits::default());
+    let items = files
+        .into_iter()
+        .enumerate()
+        .map(|(id, path)| pipeline::WorkItem { id, path, edits: edits.clone(), overwrite: false, output: None })
+        .collect();
     pipeline::run(&engine, items, &settings, &cancel, &|ev| match ev {
         Event::Done { id, output, size, secs } => {
             println!("ok    {} -> {} ({}x{}, {secs:.1}s)", names[id], output.display(), size.0, size.1)

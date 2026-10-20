@@ -11,11 +11,12 @@ use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
     TextureHandle, TextureOptions, Vec2, pos2, vec2,
 };
-use image::AnimationDecoder;
 use image::codecs::gif::GifDecoder;
+use image::{AnimationDecoder, RgbaImage};
 
+use crate::adjust::{self, Channel, Edits, Stage};
 use crate::engine::{Engine, Model};
-use crate::pipeline::{self, AnimFormat, Event, IMAGE_EXTS, OutFormat, Settings, Smoothing};
+use crate::pipeline::{self, AnimFormat, Event, IMAGE_EXTS, OutFormat, Settings, Smoothing, WorkItem};
 use crate::theme;
 
 const SETTINGS_KEY: &str = "settings";
@@ -59,6 +60,9 @@ enum Msg {
     Thumb { id: usize, image: ColorImage, dims: (u32, u32) },
     ThumbFailed,
     Preview { id: usize, after: bool, frames: Result<Vec<(ColorImage, f64)>, String> },
+    LiveSource { id: usize, src: Result<LiveSource, String> },
+    Rendered { id: usize, generation: u64, before: ColorImage, after: ColorImage },
+    AiPreview { key: AiKey, result: Result<Arc<RgbaImage>, String> },
 }
 
 /// Sender that wakes the UI whenever a message is delivered.
@@ -118,6 +122,10 @@ struct Item {
     status: Status,
     thumb: Option<TextureHandle>,
     thumb_requested: bool,
+    /// Edits for this image only; `None` uses the shared edits.
+    edits: Option<Arc<Edits>>,
+    /// Re-process even if the output exists, because the edits changed after it was written.
+    overwrite: bool,
 }
 
 struct Job {
@@ -164,22 +172,127 @@ impl Anim {
     }
 }
 
-#[derive(Default)]
-struct Preview {
-    id: Option<usize>,
-    before: Option<Result<Anim, String>>,
-    after: Option<Result<Anim, String>>,
-    after_requested: bool,
+/// Zoom/pan/split state of the compare view.
+struct View {
     split: f32,
     zoom: f32,
     center: Vec2,
     dragging_split: bool,
 }
 
+impl Default for View {
+    fn default() -> Self {
+        View { split: 0.5, zoom: 1.0, center: vec2(0.5, 0.5), dragging_split: false }
+    }
+}
+
+#[derive(Default)]
+struct Preview {
+    id: Option<usize>,
+    before: Option<Result<Anim, String>>,
+    after: Option<Result<Anim, String>>,
+    after_requested: bool,
+    view: View,
+}
+
 impl Preview {
     fn reset(&mut self, id: Option<usize>) {
-        *self = Preview { id, split: 0.5, zoom: 1.0, center: vec2(0.5, 0.5), ..Default::default() };
+        *self = Preview { id, ..Default::default() };
     }
+}
+
+/// Longest side of the image the live editor works on.
+const LIVE_SIZE: u32 = 1280;
+/// Longest side of the AI result the live editor applies after-AI edits to.
+const LIVE_AI_SIZE: u32 = 2048;
+
+/// The selected image, decoded at preview size for live editing.
+struct LiveSource {
+    id: usize,
+    image: Arc<RgbaImage>,
+    /// Size of the real file.
+    full: (u32, u32),
+    is_gif: bool,
+    histograms: Box<[[u32; 256]; 4]>,
+}
+
+/// Everything an AI preview depends on; a new one runs when this changes.
+#[derive(Clone, PartialEq)]
+struct AiKey {
+    id: usize,
+    pre: Stage,
+    model: Model,
+    scale: u32,
+    smoothing: Option<f32>,
+    gpu: Option<u32>,
+    tile: u32,
+    tta: bool,
+}
+
+/// Everything a rendered live preview depends on.
+#[derive(Clone, PartialEq)]
+struct RenderKey {
+    id: usize,
+    edits: Edits,
+    scale: u32,
+    ai: Option<AiKey>,
+}
+
+struct RenderRequest {
+    id: usize,
+    generation: u64,
+    source: Arc<RgbaImage>,
+    full: (u32, u32),
+    scale: u32,
+    ai: Option<Arc<RgbaImage>>,
+    edits: Edits,
+}
+
+struct AiJob {
+    key: AiKey,
+    cancel: Arc<AtomicBool>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+/// State of the live edit preview. Everything here is in memory only.
+#[derive(Default)]
+struct Live {
+    /// The item the live view is for; `source` is `None` while it loads.
+    target: Option<usize>,
+    source: Option<Result<LiveSource, String>>,
+    with_ai: bool,
+    ai: Option<(AiKey, Result<Arc<RgbaImage>, String>)>,
+    ai_job: Option<AiJob>,
+    /// When the wanted AI preview last changed, for debouncing.
+    ai_changed: Option<Instant>,
+    renderer: Option<Sender<RenderRequest>>,
+    sent: Option<RenderKey>,
+    generation: u64,
+    shown: u64,
+    before: Option<Anim>,
+    after: Option<Anim>,
+}
+
+impl Live {
+    fn source(&self) -> Option<&LiveSource> {
+        self.source.as_ref().and_then(|s| s.as_ref().ok())
+    }
+
+    fn rendering(&self) -> bool {
+        self.shown < self.generation
+    }
+
+    fn stop_ai(&mut self) {
+        if let Some(job) = &self.ai_job {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Upscale,
+    Adjust,
 }
 
 pub struct App {
@@ -197,6 +310,16 @@ pub struct App {
     selected: Option<usize>,
     job: Option<Job>,
     preview: Preview,
+    tab: Tab,
+    /// Shared edits for every image without its own. Kept in memory only.
+    edits: Edits,
+    edit_after_ai: bool,
+    curve_channel: Channel,
+    curve_drag: Option<usize>,
+    edit_clipboard: Option<Edits>,
+    /// Show the live edit instead of the saved result.
+    live_mode: bool,
+    live: Live,
     notice: Option<(String, Color32)>,
     scanning: usize,
     tx: Tx,
@@ -238,6 +361,14 @@ impl App {
             selected: None,
             job: None,
             preview,
+            tab: Tab::Upscale,
+            edits: Edits::default(),
+            edit_after_ai: false,
+            curve_channel: Channel::Rgb,
+            curve_drag: None,
+            edit_clipboard: None,
+            live_mode: false,
+            live: Live { renderer: Some(spawn_renderer(&tx)), ..Default::default() },
             notice: None,
             scanning: 0,
             tx,
@@ -280,6 +411,27 @@ impl App {
                     }
                 }
                 Msg::ThumbFailed => {}
+                Msg::LiveSource { id, src } => {
+                    if self.live.target == Some(id) {
+                        self.live.source = Some(src);
+                    }
+                }
+                Msg::Rendered { id, generation, before, after } => {
+                    if self.live.source().is_some_and(|s| s.id == id) && generation > self.live.shown {
+                        self.live.shown = generation;
+                        self.live.before = Some(Anim::new(ctx, "live-before", vec![(before, 0.0)]));
+                        self.live.after = Some(Anim::new(ctx, "live-after", vec![(after, 0.0)]));
+                    }
+                }
+                Msg::AiPreview { key, result } => {
+                    if self.live.ai_job.as_ref().is_some_and(|j| j.key == key) {
+                        self.live.ai_job = None;
+                    }
+                    let cancelled = result.as_ref().is_err_and(|e| e.contains("cancelled"));
+                    if !cancelled && self.live.source().is_some_and(|s| s.id == key.id) {
+                        self.live.ai = Some((key, result));
+                    }
+                }
                 Msg::Preview { id, after, frames } => {
                     if self.preview.id == Some(id) {
                         let anim = frames.map(|f| Anim::new(ctx, &format!("pv-{id}-{after}"), f));
@@ -327,6 +479,9 @@ impl App {
     fn set_status(&mut self, id: usize, status: Status) {
         let finished = status.output().is_some();
         if let Some(item) = self.item_mut(id) {
+            if finished {
+                item.overwrite = false;
+            }
             item.status = status;
         }
         if finished && self.preview.id == Some(id) {
@@ -370,6 +525,8 @@ impl App {
                 status: Status::Pending,
                 thumb: None,
                 thumb_requested: false,
+                edits: None,
+                overwrite: false,
             });
             added += 1;
         }
@@ -393,18 +550,62 @@ impl App {
     }
 
     fn start(&mut self) {
-        let EngineState::Ready(engine) = &self.engine else { return };
-        let mut ids = Vec::new();
+        let shared = Arc::new(self.edits.clone());
         let mut work = Vec::new();
         for item in &mut self.items {
             if matches!(item.status, Status::Pending | Status::Failed(_)) {
-                item.status = Status::Queued;
-                ids.push(item.id);
-                work.push((item.id, item.path.clone()));
+                work.push(WorkItem {
+                    id: item.id,
+                    path: item.path.clone(),
+                    edits: item.edits.clone().unwrap_or_else(|| shared.clone()),
+                    overwrite: item.overwrite,
+                    output: None,
+                });
             }
         }
-        if work.is_empty() {
+        self.run_job(work);
+    }
+
+    /// Asks where to save item `id` (defaulting to its usual output next to the original) and
+    /// processes it there with its current edits.
+    fn export(&mut self, id: usize) {
+        let Some(item) = self.item(id) else { return };
+        let default = pipeline::output_path(&item.path, &Settings { out_dir: None, ..self.settings.clone() });
+        let mut dialog = rfd::FileDialog::new().set_title("Export").set_file_name(default.file_name().unwrap_or_default().to_string_lossy());
+        if let Some(dir) = item.path.parent() {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog = if item.is_gif {
+            dialog.add_filter("GIF", &["gif"]).add_filter("Animated WebP", &["webp"])
+        } else {
+            dialog.add_filter("Image", &["png", "jpg", "jpeg", "webp"])
+        };
+        let Some(mut out) = dialog.save_file() else { return };
+        let allowed: &[&str] = if item.is_gif { &["gif", "webp"] } else { &["png", "jpg", "jpeg", "webp"] };
+        let ext = out.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if !allowed.contains(&ext.as_str()) {
+            out.as_mut_os_string().push(format!(".{}", default.extension().unwrap_or_default().to_string_lossy()));
+        }
+        let work = WorkItem {
+            id,
+            path: item.path.clone(),
+            edits: item.edits.clone().unwrap_or_else(|| Arc::new(self.edits.clone())),
+            overwrite: true,
+            output: Some(out),
+        };
+        self.run_job(vec![work]);
+    }
+
+    fn run_job(&mut self, work: Vec<WorkItem>) {
+        let EngineState::Ready(engine) = &self.engine else { return };
+        if work.is_empty() || self.job.is_some() {
             return;
+        }
+        let ids: Vec<usize> = work.iter().map(|w| w.id).collect();
+        for item in &mut self.items {
+            if ids.contains(&item.id) {
+                item.status = Status::Queued;
+            }
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.notice = None;
@@ -494,6 +695,143 @@ impl App {
         }
     }
 
+    /// Edits that apply to item `id`.
+    fn edits_for(&self, id: Option<usize>) -> &Edits {
+        id.and_then(|id| self.item(id)).and_then(|i| i.edits.as_deref()).unwrap_or(&self.edits)
+    }
+
+    /// Stores edited values for item `id` (or the shared edits) and marks affected finished
+    /// items for re-processing so the queue reflects the new look.
+    fn set_edits(&mut self, id: Option<usize>, edits: Edits) {
+        let custom = id.and_then(|id| self.item(id)).is_some_and(|i| i.edits.is_some());
+        let target = if custom { id } else { None };
+        match target.and_then(|id| self.item_mut(id)) {
+            Some(item) => item.edits = Some(Arc::new(edits)),
+            None => self.edits = edits,
+        }
+        let mut reset = Vec::new();
+        for item in &mut self.items {
+            let affected = match target {
+                Some(id) => item.id == id,
+                None => item.edits.is_none(),
+            };
+            if affected && item.status.output().is_some() {
+                item.status = Status::Pending;
+                item.overwrite = true;
+                reset.push(item.id);
+            }
+        }
+        if self.preview.id.is_some_and(|id| reset.contains(&id)) {
+            self.preview.after = None;
+            self.preview.after_requested = false;
+        }
+    }
+
+    /// Gives item `id` its own copy of the edits, or returns it to the shared ones.
+    fn set_custom(&mut self, id: usize, custom: bool) {
+        let before = self.edits_for(Some(id)).clone();
+        let changed = before != self.edits;
+        let Some(item) = self.items.iter_mut().find(|i| i.id == id) else { return };
+        item.edits = custom.then(|| Arc::new(before.clone()));
+        if !custom && changed && item.status.output().is_some() {
+            item.status = Status::Pending;
+            item.overwrite = true;
+        }
+    }
+
+    /// Keeps the live edit preview in step with the selection, edits and settings.
+    fn sync_live(&mut self) {
+        let Some(id) = self.selected.filter(|_| self.live_mode) else {
+            self.live.stop_ai();
+            return;
+        };
+        if self.live.target != Some(id) {
+            let Some((path, is_gif)) = self.item(id).map(|i| (i.path.clone(), i.is_gif)) else { return };
+            self.live.stop_ai();
+            self.live.target = Some(id);
+            self.live.source = None;
+            self.live.ai = None;
+            self.live.before = None;
+            self.live.after = None;
+            self.live.sent = None;
+            spawn_live_source(id, path, is_gif, &self.tx);
+            return;
+        }
+        let Some(src) = self.live.source() else { return };
+        let (image, full, is_gif) = (src.image.clone(), src.full, src.is_gif);
+        let edits = self.edits_for(Some(id)).clone();
+
+        // AI preview: rerun (debounced) whenever its inputs change.
+        let model = if is_gif { self.settings.gif_model } else { self.settings.model };
+        let wanted = (self.live.with_ai && self.has_model(model)).then(|| AiKey {
+            id,
+            pre: edits.pre.clone(),
+            model,
+            scale: self.settings.scale,
+            smoothing: if is_gif { self.settings.gif_smoothing.sigma() } else { None },
+            gpu: self.settings.gpu,
+            tile: self.settings.tile,
+            tta: self.settings.tta,
+        });
+        match &wanted {
+            Some(key) if self.live.ai.as_ref().is_none_or(|(k, _)| k != key) && self.live.ai_job.as_ref().is_none_or(|j| &j.key != key) => {
+                let since = *self.live.ai_changed.get_or_insert_with(Instant::now);
+                let wait = std::time::Duration::from_millis(400).saturating_sub(since.elapsed());
+                if wait.is_zero() {
+                    self.live.ai_changed = None;
+                    self.start_ai_preview(key.clone(), &image, full);
+                } else {
+                    self.tx.ctx.request_repaint_after(wait);
+                }
+            }
+            Some(_) => self.live.ai_changed = None,
+            None => self.live.stop_ai(),
+        }
+
+        // Use the latest AI result even while a newer one is on its way.
+        let ai = wanted
+            .as_ref()
+            .and(self.live.ai.as_ref())
+            .and_then(|(k, r)| r.as_ref().ok().map(|img| (k.clone(), img.clone())))
+            .filter(|(k, _)| k.id == id && k.scale == self.settings.scale);
+        let key = RenderKey { id, edits: edits.clone(), scale: self.settings.scale, ai: ai.as_ref().map(|(k, _)| k.clone()) };
+        if self.live.sent.as_ref() != Some(&key) {
+            self.live.sent = Some(key);
+            self.live.generation += 1;
+            if let Some(r) = &self.live.renderer {
+                let _ = r.send(RenderRequest {
+                    id,
+                    generation: self.live.generation,
+                    source: image,
+                    full,
+                    scale: self.settings.scale,
+                    ai: ai.map(|(_, img)| img),
+                    edits,
+                });
+            }
+        }
+    }
+
+    fn start_ai_preview(&mut self, key: AiKey, image: &Arc<RgbaImage>, full: (u32, u32)) {
+        let EngineState::Ready(engine) = &self.engine else { return };
+        self.live.stop_ai();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (engine, settings, tx, image, flag) =
+            (engine.clone(), self.settings.clone(), self.tx.clone(), image.clone(), cancel.clone());
+        let job_key = key.clone();
+        let worker = std::thread::spawn(move || {
+            let result = (|| {
+                let src_scale = image.width() as f32 / full.0.max(1) as f32;
+                let input = key.pre.apply((*image).clone(), src_scale);
+                let up = pipeline::upscale_image(&engine, &input, key.model, &settings, key.smoothing, &flag)?;
+                Ok(Arc::new(fit_within(up, LIVE_AI_SIZE)))
+            })()
+            .map_err(|e: anyhow::Error| format!("{e:#}"));
+            tx.send(Msg::AiPreview { key, result });
+        });
+        self.live.ai_job = Some(AiJob { key: job_key, cancel, worker });
+    }
+
     // --- UI -----------------------------------------------------------------------------------
 
     fn header(&mut self, ui: &mut egui::Ui) {
@@ -531,6 +869,218 @@ impl App {
     }
 
     fn settings_panel(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 8.0) / 2.0;
+            for (tab, label) in [(Tab::Upscale, "⬆  Upscale"), (Tab::Adjust, "🎨  Adjust")] {
+                if segment(ui, label, self.tab == tab, w, 34.0).clicked() && self.tab != tab {
+                    self.tab = tab;
+                    self.live_mode = tab == Tab::Adjust;
+                }
+            }
+        });
+        ui.add_space(2.0);
+        match self.tab {
+            Tab::Upscale => self.upscale_settings(ui),
+            Tab::Adjust => self.adjust_panel(ui),
+        }
+    }
+
+    fn adjust_panel(&mut self, ui: &mut egui::Ui) {
+        let sel = self.selected.filter(|id| self.item(*id).is_some());
+        let custom = sel.and_then(|id| self.item(id)).is_some_and(|i| i.edits.is_some());
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            section(ui, "APPLY TO");
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 8.0) / 2.0;
+                if segment(ui, "All images", !custom, w, 30.0).clicked()
+                    && custom
+                    && let Some(id) = sel
+                {
+                    self.set_custom(id, false);
+                }
+                let resp = ui.add_enabled_ui(sel.is_some(), |ui| segment(ui, "This image", custom, w, 30.0)).inner;
+                if resp.clicked()
+                    && !custom
+                    && let Some(id) = sel
+                {
+                    self.set_custom(id, true);
+                }
+            });
+            let shared_users = self.items.iter().filter(|i| i.edits.is_none()).count();
+            hint(
+                ui,
+                &if custom {
+                    "Editing this image only. \"All images\" drops its own edits.".to_string()
+                } else {
+                    format!("Shared edits for {shared_users} image(s) without their own.")
+                },
+            );
+
+            section(ui, "STAGE");
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 8.0) / 2.0;
+                for (post, label) in [(false, "Before AI"), (true, "After AI")] {
+                    let e = self.edits_for(sel);
+                    let active = !if post { &e.post } else { &e.pre }.is_identity();
+                    let text = if active { format!("{label}  ●") } else { label.to_string() };
+                    if segment(ui, &text, self.edit_after_ai == post, w, 30.0).clicked() {
+                        self.edit_after_ai = post;
+                        self.curve_drag = None;
+                    }
+                }
+            });
+            hint(
+                ui,
+                if self.edit_after_ai {
+                    "Applied to the upscaled result: final curves, colour and sharpening."
+                } else {
+                    "Applied to the source before the AI sees it: clean up noise, fix levels, rotate."
+                },
+            );
+
+            let original = self.edits_for(sel).clone();
+            let mut edits = original.clone();
+            let post = self.edit_after_ai;
+            let histograms = self.live.source().map(|s| *s.histograms);
+            let auto_source: Option<Arc<RgbaImage>> = if post {
+                self.live.ai.as_ref().and_then(|(_, r)| r.as_ref().ok().cloned())
+            } else {
+                None
+            }
+            .or_else(|| self.live.source().map(|s| s.image.clone()));
+            let s = if post { &mut edits.post } else { &mut edits.pre };
+            let d = Stage::default();
+
+            if !post && tool_section(ui, "Transform", s.has_transform(), |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("⟲ Rotate").on_hover_text("Rotate left").clicked() {
+                        s.rotate = (s.rotate + 3) % 4;
+                    }
+                    if ui.button("⟳ Rotate").on_hover_text("Rotate right").clicked() {
+                        s.rotate = (s.rotate + 1) % 4;
+                    }
+                    ui.toggle_value(&mut s.flip_h, "⇔ Flip");
+                    ui.toggle_value(&mut s.flip_v, "⇕ Flip");
+                });
+            }) {
+                (s.rotate, s.flip_h, s.flip_v) = (0, false, false);
+            }
+
+            if tool_section(ui, "Denoise", s.denoise > 0.0 || s.denoise_color > 0.0, |ui| {
+                slider(ui, "Luminance", &mut s.denoise, 0.0..=100.0, d.denoise, 0, "");
+                slider(ui, "Colour", &mut s.denoise_color, 0.0..=100.0, d.denoise_color, 0, "");
+                slider(ui, "Keep detail", &mut s.denoise_detail, 0.0..=100.0, d.denoise_detail, 0, "");
+            }) {
+                (s.denoise, s.denoise_color, s.denoise_detail) = (d.denoise, d.denoise_color, d.denoise_detail);
+            }
+
+            let levels_changed = s.black != d.black || s.white != d.white || s.gamma != d.gamma;
+            if tool_section(ui, "Levels", levels_changed, |ui| {
+                let (mut black, mut white) = (s.black * 255.0, s.white * 255.0);
+                slider(ui, "Black point", &mut black, 0.0..=254.0, 0.0, 0, "");
+                slider(ui, "White point", &mut white, 1.0..=255.0, 255.0, 0, "");
+                slider(ui, "Midtones", &mut s.gamma, 0.2..=5.0, d.gamma, 2, "");
+                s.black = black.min(white - 1.0) / 255.0;
+                s.white = white.max(black + 1.0) / 255.0;
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(auto_source.is_some(), egui::Button::new("Auto levels"))
+                        .on_hover_text("Stretch the darkest and brightest 0.1% to black and white")
+                        .clicked()
+                        && let Some(img) = &auto_source
+                    {
+                        (s.black, s.white) = adjust::auto_levels(img);
+                    }
+                });
+            }) {
+                (s.black, s.white, s.gamma) = (d.black, d.white, d.gamma);
+            }
+
+            let tone_changed = s.exposure != 0.0 || s.contrast != 0.0 || s.highlights != 0.0 || s.shadows != 0.0;
+            if tool_section(ui, "Tone", tone_changed, |ui| {
+                slider(ui, "Exposure", &mut s.exposure, -3.0..=3.0, 0.0, 2, " EV");
+                slider(ui, "Contrast", &mut s.contrast, -100.0..=100.0, 0.0, 0, "");
+                slider(ui, "Highlights", &mut s.highlights, -100.0..=100.0, 0.0, 0, "");
+                slider(ui, "Shadows", &mut s.shadows, -100.0..=100.0, 0.0, 0, "");
+            }) {
+                (s.exposure, s.contrast, s.highlights, s.shadows) = (0.0, 0.0, 0.0, 0.0);
+            }
+
+            let colour_changed = s.temperature != 0.0 || s.tint != 0.0 || s.saturation != 0.0 || s.vibrance != 0.0 || s.hue != 0.0;
+            if tool_section(ui, "Colour", colour_changed, |ui| {
+                slider(ui, "Temperature", &mut s.temperature, -100.0..=100.0, 0.0, 0, "");
+                slider(ui, "Tint", &mut s.tint, -100.0..=100.0, 0.0, 0, "");
+                slider(ui, "Saturation", &mut s.saturation, -100.0..=100.0, 0.0, 0, "");
+                slider(ui, "Vibrance", &mut s.vibrance, -100.0..=100.0, 0.0, 0, "");
+                slider(ui, "Hue", &mut s.hue, -180.0..=180.0, 0.0, 0, "°");
+            }) {
+                (s.temperature, s.tint, s.saturation, s.vibrance, s.hue) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            }
+
+            let channel = self.curve_channel;
+            let mut new_channel = channel;
+            if tool_section(ui, "Curves", !s.curves.is_identity(), |ui| {
+                ui.horizontal(|ui| {
+                    for c in Channel::ALL {
+                        let modified = !adjust::is_identity_curve(s.curves.get(c));
+                        let text = RichText::new(if modified { format!("{}•", c.label()) } else { c.label().to_string() })
+                            .color(channel_color(c));
+                        if ui.selectable_label(channel == c, text).clicked() {
+                            new_channel = c;
+                        }
+                    }
+                });
+                let hist = histograms.as_ref().map(|h| &h[channel as usize]);
+                curve_editor(ui, s.curves.get_mut(channel), hist, channel_color(channel), &mut self.curve_drag);
+                ui.horizontal(|ui| {
+                    hint(ui, "Click to add · drag · right-click removes");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Reset channel").clicked() {
+                            *s.curves.get_mut(channel) = adjust::Curves::default().get(channel).clone();
+                        }
+                    });
+                });
+            }) {
+                s.curves = adjust::Curves::default();
+            }
+            if new_channel != channel {
+                self.curve_channel = new_channel;
+                self.curve_drag = None;
+            }
+
+            if tool_section(ui, "Detail", s.clarity != 0.0 || s.sharpen > 0.0, |ui| {
+                slider(ui, "Clarity", &mut s.clarity, -100.0..=100.0, 0.0, 0, "");
+                ui.add_space(4.0);
+                ui.label(RichText::new("Unsharp mask").size(12.5).strong());
+                slider(ui, "Amount", &mut s.sharpen, 0.0..=300.0, 0.0, 0, "%");
+                slider(ui, "Radius", &mut s.sharpen_radius, 0.3..=5.0, d.sharpen_radius, 1, " px");
+                slider(ui, "Threshold", &mut s.sharpen_threshold, 0.0..=32.0, d.sharpen_threshold, 0, "");
+                hint(ui, "Radius is in pixels of the image this stage works on (the upscaled one, after AI).");
+            }) {
+                (s.clarity, s.sharpen, s.sharpen_radius, s.sharpen_threshold) = (0.0, 0.0, d.sharpen_radius, d.sharpen_threshold);
+            }
+
+            ui.add_space(10.0);
+            let (stage_identity, all_identity) = (s.is_identity(), edits.is_identity());
+            let (mut reset_stage, mut reset_all) = (false, false);
+            ui.horizontal(|ui| {
+                reset_stage = ui.add_enabled(!stage_identity, egui::Button::new("Reset stage")).clicked();
+                reset_all = ui.add_enabled(!all_identity, egui::Button::new("Reset all")).clicked();
+            });
+            if reset_all {
+                edits = Edits::default();
+            } else if reset_stage {
+                *if post { &mut edits.post } else { &mut edits.pre } = Stage::default();
+            }
+            hint(ui, "Double-click a slider's name to reset it. Edits stay in memory only and are never saved to disk.");
+
+            if edits != original {
+                self.set_edits(sel, edits);
+            }
+        });
+    }
+
+    fn upscale_settings(&mut self, ui: &mut egui::Ui) {
         let locked = self.job.is_some();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_enabled_ui(!locked, |ui| {
@@ -814,6 +1364,8 @@ impl App {
                 };
                 let id = item.id;
                 let has_out = item.status.output().is_some();
+                let has_own = item.edits.is_some();
+                let can_paste = self.edit_clipboard.is_some();
                 resp.context_menu(|ui| {
                     if ui.add_enabled(has_out, egui::Button::new("Open result")).clicked() {
                         action = Some((id, RowAction::OpenOutput));
@@ -823,6 +1375,16 @@ impl App {
                     }
                     if ui.button("Open original").clicked() {
                         action = Some((id, RowAction::OpenInput));
+                    }
+                    ui.separator();
+                    if ui.button("Copy edits").clicked() {
+                        action = Some((id, RowAction::CopyEdits));
+                    }
+                    if ui.add_enabled(can_paste, egui::Button::new("Paste edits")).clicked() {
+                        action = Some((id, RowAction::PasteEdits));
+                    }
+                    if ui.add_enabled(has_own, egui::Button::new("Use shared edits")).clicked() {
+                        action = Some((id, RowAction::DropEdits));
                     }
                     ui.separator();
                     if ui.button("Remove from queue").clicked() {
@@ -842,6 +1404,14 @@ impl App {
                 RowAction::ShowFolder => item.status.output().and_then(Path::parent).map(open_path).unwrap_or(()),
                 RowAction::OpenInput => open_path(&item.path.clone()),
                 RowAction::Remove => self.remove(|i| i.id != id),
+                RowAction::CopyEdits => self.edit_clipboard = Some(self.edits_for(Some(id)).clone()),
+                RowAction::PasteEdits => {
+                    if let Some(edits) = self.edit_clipboard.clone() {
+                        self.set_custom(id, true);
+                        self.set_edits(Some(id), edits);
+                    }
+                }
+                RowAction::DropEdits => self.set_custom(id, false),
             }
         }
     }
@@ -879,8 +1449,20 @@ impl App {
         let dims = item.dims;
         let status = item.status.clone();
         let input = item.path.clone();
+        let is_gif = item.is_gif;
 
-        ui.label(RichText::new(&name).strong().size(15.0));
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (live, label) in [(true, "Live edit"), (false, "Result")] {
+                    if ui.selectable_label(self.live_mode == live, label).clicked() {
+                        self.live_mode = live;
+                    }
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&name).strong().size(15.0)).truncate());
+                });
+            });
+        });
         let mut info = String::new();
         if let Some((w, h)) = dims {
             info = format!("{w}×{h}");
@@ -888,16 +1470,80 @@ impl App {
         if let Status::Done { size, .. } = &status {
             info = format!("{info}  →  {}×{}", size.0, size.1);
         }
+        if self.live_mode && is_gif {
+            info.push_str("  ·  editing shows the first frame");
+        }
         ui.label(RichText::new(info).color(theme::MUTED));
 
         let bottom_h = 44.0;
         let avail = ui.available_size() - vec2(0.0, bottom_h);
         let (rect, resp) = ui.allocate_exact_size(avail.max(vec2(10.0, 10.0)), Sense::click_and_drag());
         ui.painter().rect_filled(rect, 10.0, theme::BG);
-        self.draw_compare(ui, rect, &resp);
+        if self.live_mode {
+            let live = &self.live;
+            let before = match &live.source {
+                Some(Err(e)) => Some(Err(e.as_str())),
+                _ => live.before.as_ref().map(Ok),
+            };
+            let with_ai = live.sent.as_ref().is_some_and(|k| k.ai.is_some());
+            let after_label = if with_ai { format!("Edited · AI {}×", self.settings.scale) } else { "Edited".to_string() };
+            let painter = draw_compare(ui, rect, &resp, &mut self.preview.view, before, live.after.as_ref(), ("Original", &after_label), false);
+            if let Some(painter) = painter {
+                let mut status = Vec::new();
+                if live.ai_job.is_some() {
+                    status.push("Running AI preview…".to_string());
+                } else if live.rendering() {
+                    status.push("Rendering…".to_string());
+                }
+                if let Some((_, Err(e))) = &live.ai
+                    && live.with_ai
+                {
+                    status.push(format!("AI preview failed: {e}"));
+                }
+                if let Some(text) = status.first() {
+                    chip(&painter, pos2(rect.left() + 16.0, rect.bottom() - 34.0), text, false);
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
+        } else {
+            let pv = &mut self.preview;
+            let after = match &pv.after {
+                Some(Ok(a)) => Some(a),
+                _ => None,
+            };
+            let loading_after = pv.after_requested && pv.after.is_none();
+            let before = pv.before.as_ref().map(|r| r.as_ref().map_err(String::as_str));
+            if let Some(painter) = draw_compare(ui, rect, &resp, &mut pv.view, before, after, ("Before", "After"), loading_after)
+                && let Some(Err(e)) = &pv.after
+            {
+                chip(&painter, pos2(rect.right() - 16.0, rect.top() + 16.0), &format!("Can't load result: {e}"), true);
+            }
+        }
 
         ui.horizontal(|ui| {
-            if let Some(out) = status.output() {
+            let model = if is_gif { self.settings.gif_model } else { self.settings.model };
+            let can_export = self.job.is_none() && matches!(self.engine, EngineState::Ready(_)) && self.has_model(model);
+            if ui
+                .add_enabled(can_export, accent_button("Export…", vec2(96.0, 30.0)))
+                .on_hover_text("Upscale this image with its edits and choose where to save it")
+                .clicked()
+                && let Some(id) = self.preview.id
+            {
+                self.export(id);
+            }
+            if self.live_mode {
+                let model = if is_gif { self.settings.gif_model } else { self.settings.model };
+                let ready = matches!(self.engine, EngineState::Ready(_));
+                ui.add_enabled(ready, egui::Checkbox::new(&mut self.live.with_ai, format!("Preview with AI ({})", model.label())))
+                    .on_hover_text("Runs the model on a preview-sized copy so after-AI edits show on real output. Nothing is saved.");
+                if self.live.with_ai && !self.has_model(model) {
+                    if self.model_downloads.contains_key(&model) {
+                        ui.add(egui::Spinner::new());
+                    } else if ui.small_button("Download model").clicked() {
+                        self.download_model(model);
+                    }
+                }
+            } else if let Some(out) = status.output() {
                 let out = out.to_path_buf();
                 if ui.button("Open result").clicked() {
                     open_path(&out);
@@ -911,107 +1557,17 @@ impl App {
                 open_path(&input);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.preview.zoom > 1.01 {
+                let view = &mut self.preview.view;
+                if view.zoom > 1.01 {
                     if ui.small_button("Reset zoom").clicked() {
-                        self.preview.zoom = 1.0;
-                        self.preview.center = vec2(0.5, 0.5);
+                        *view = View { split: view.split, ..View::default() };
                     }
-                    ui.label(RichText::new(format!("{:.0}%", self.preview.zoom * 100.0)).color(theme::MUTED));
+                    ui.label(RichText::new(format!("{:.0}%", view.zoom * 100.0)).color(theme::MUTED));
                 } else {
                     ui.label(RichText::new("Scroll to zoom · drag to pan").color(theme::MUTED).size(12.0));
                 }
             });
         });
-    }
-
-    fn draw_compare(&mut self, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
-        let ctx = ui.ctx().clone();
-        let pv = &mut self.preview;
-        let before = match &pv.before {
-            None => return spinner_at(ui, area),
-            Some(Err(e)) => return error_at(ui, area, e),
-            Some(Ok(a)) => a,
-        };
-        let after = match &pv.after {
-            Some(Ok(a)) => Some(a),
-            _ => None,
-        };
-        let loading_after = pv.after_requested && pv.after.is_none();
-
-        // Fit the image into the area, keeping aspect.
-        let aspect = after.map_or(before.aspect(), Anim::aspect);
-        let inner = area.shrink(8.0);
-        let mut size = vec2(inner.width(), inner.width() / aspect);
-        if size.y > inner.height() {
-            size = vec2(inner.height() * aspect, inner.height());
-        }
-        let img = Rect::from_center_size(inner.center(), size);
-
-        // Zoom (scroll wheel) around the cursor and pan (drag).
-        let view = 1.0 / pv.zoom;
-        if resp.hovered()
-            && let Some(p) = resp.hover_pos()
-        {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                let rel = (p - img.min) / img.size();
-                let uv = pv.center - Vec2::splat(view / 2.0) + rel * view;
-                pv.zoom = (pv.zoom * (scroll * 0.004).exp()).clamp(1.0, 32.0);
-                let v = 1.0 / pv.zoom;
-                pv.center = uv - rel * v + Vec2::splat(v / 2.0);
-            }
-        }
-        let split_x = img.left() + pv.split * img.width();
-        if resp.drag_started() {
-            pv.dragging_split = after.is_some() && resp.interact_pointer_pos().is_some_and(|p| (p.x - split_x).abs() < 14.0);
-        }
-        if resp.dragged() {
-            if pv.dragging_split {
-                if let Some(p) = resp.interact_pointer_pos() {
-                    pv.split = ((p.x - img.left()) / img.width()).clamp(0.0, 1.0);
-                }
-            } else {
-                pv.center -= resp.drag_delta() / img.size() / pv.zoom;
-            }
-        }
-        if resp.double_clicked() {
-            pv.zoom = 1.0;
-        }
-        let v = 1.0 / pv.zoom;
-        pv.center = vec2(pv.center.x.clamp(v / 2.0, 1.0 - v / 2.0), pv.center.y.clamp(v / 2.0, 1.0 - v / 2.0));
-        let uv = Rect::from_center_size(pos2(pv.center.x, pv.center.y), Vec2::splat(v));
-
-        let painter = ui.painter().with_clip_rect(area);
-        match after {
-            None => {
-                painter.image(before.current(&ctx).id(), img, uv, Color32::WHITE);
-                chip(&painter, img.left_top() + vec2(8.0, 8.0), "Original", false);
-                if loading_after {
-                    spinner_at(ui, Rect::from_center_size(img.center(), vec2(40.0, 40.0)));
-                }
-            }
-            Some(after) => {
-                let split_x = img.left() + pv.split * img.width();
-                let left = Rect::from_min_max(img.min, pos2(split_x, img.max.y));
-                let right = Rect::from_min_max(pos2(split_x, img.min.y), img.max);
-                painter.with_clip_rect(left.intersect(area)).image(before.current(&ctx).id(), img, uv, Color32::WHITE);
-                painter.with_clip_rect(right.intersect(area)).image(after.current(&ctx).id(), img, uv, Color32::WHITE);
-                painter.line_segment([pos2(split_x, img.top()), pos2(split_x, img.bottom())], Stroke::new(2.0, Color32::WHITE));
-                let knob = pos2(split_x, img.center().y);
-                painter.circle(knob, 13.0, theme::ACCENT, Stroke::new(2.0, Color32::WHITE));
-                painter.text(knob, egui::Align2::CENTER_CENTER, "⇔", egui::FontId::proportional(14.0), Color32::WHITE);
-                chip(&painter, img.left_top() + vec2(8.0, 8.0), "Before", false);
-                chip(&painter, pos2(img.right() - 8.0, img.top() + 8.0), "After", true);
-                if resp.hovered()
-                    && resp.hover_pos().is_some_and(|p| (p.x - split_x).abs() < 14.0)
-                {
-                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                }
-            }
-        }
-        if let Some(Err(e)) = &pv.after {
-            chip(&painter, pos2(img.right() - 8.0, img.top() + 8.0), &format!("Can't load result: {e}"), true);
-        }
     }
 
     fn bottom_bar(&mut self, ui: &mut egui::Ui) {
@@ -1098,6 +1654,7 @@ impl eframe::App for App {
             self.remove(|i| i.id != id);
         }
         self.sync_preview();
+        self.sync_live();
 
         let pad = |x: i8, y: i8| egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(x, y));
         egui::Panel::top("header")
@@ -1129,13 +1686,24 @@ impl eframe::App for App {
     /// Stops the engine and waits for the worker so the GPU, VRAM and temp files are released
     /// before the process exits. (The engine is also tied to our lifetime via PR_SET_PDEATHSIG.)
     fn on_exit(&mut self) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut workers = Vec::new();
         if let Some(job) = &mut self.job {
             job.cancel.store(true, Ordering::Relaxed);
-            if let Some(worker) = job.worker.take() {
-                let deadline = Instant::now() + std::time::Duration::from_secs(5);
-                while !worker.is_finished() && Instant::now() < deadline {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
+            workers.extend(job.worker.take());
+        }
+        if let Some(ai) = self.live.ai_job.take() {
+            ai.cancel.store(true, Ordering::Relaxed);
+            workers.push(ai.worker);
+        }
+        // Stop the live renderer and drop in-memory edits and previews.
+        self.live = Live::default();
+        self.edits = Edits::default();
+        for worker in workers {
+            while !worker.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            if worker.is_finished() {
                 let _ = worker.join();
             }
         }
@@ -1149,6 +1717,9 @@ enum RowAction {
     ShowFolder,
     OpenInput,
     Remove,
+    CopyEdits,
+    PasteEdits,
+    DropEdits,
 }
 
 fn row_contents(ui: &egui::Ui, rect: Rect, item: &Item) {
@@ -1175,6 +1746,9 @@ fn row_contents(ui: &egui::Ui, rect: Rect, item: &Item) {
     let mut meta = Vec::new();
     if item.is_gif {
         meta.push("GIF".to_string());
+    }
+    if item.edits.is_some() {
+        meta.push("✎ own edits".to_string());
     }
     if let Some((w, h)) = item.dims {
         meta.push(format!("{w}×{h}"));
@@ -1216,6 +1790,146 @@ fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(12.0).color(theme::MUTED));
 }
 
+/// A button in a segmented control.
+fn segment(ui: &mut egui::Ui, text: &str, selected: bool, w: f32, h: f32) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(text).strong())
+        .min_size(vec2(w, h))
+        .fill(if selected { theme::CARD_HOVER } else { theme::PANEL })
+        .stroke(Stroke::new(1.0, if selected { theme::ACCENT } else { theme::BORDER }));
+    ui.add(btn)
+}
+
+/// A collapsible card for one tool. Returns true when its Reset button was clicked.
+fn tool_section(ui: &mut egui::Ui, title: &str, modified: bool, body: impl FnOnce(&mut egui::Ui)) -> bool {
+    let mut reset = false;
+    ui.add_space(6.0);
+    theme::card().inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let id = ui.make_persistent_id(("tool", title));
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
+            .show_header(ui, |ui| {
+                ui.label(RichText::new(title).strong());
+                if modified {
+                    ui.label(RichText::new("●").color(theme::ACCENT).size(10.0));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add_enabled(modified, egui::Button::new(RichText::new("Reset").size(12.0)).small()).clicked() {
+                        reset = true;
+                    }
+                });
+            })
+            .body(|ui| {
+                ui.add_space(2.0);
+                body(ui);
+            });
+    });
+    reset
+}
+
+/// A labelled slider; double-clicking the label restores `default`.
+fn slider(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, default: f32, decimals: usize, suffix: &str) {
+    ui.horizontal(|ui| {
+        let color = if *v != default { theme::TEXT } else { theme::MUTED };
+        let resp = ui
+            .add_sized([84.0, 20.0], egui::Label::new(RichText::new(label).size(13.0).color(color)).sense(Sense::click()).truncate())
+            .on_hover_text("Double-click to reset");
+        if resp.double_clicked() {
+            *v = default;
+        }
+        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).max(40.0);
+        ui.add(egui::Slider::new(v, range).fixed_decimals(decimals).suffix(suffix));
+    });
+}
+
+fn channel_color(c: Channel) -> Color32 {
+    match c {
+        Channel::Rgb => theme::TEXT,
+        Channel::R => Color32::from_rgb(0xf8, 0x71, 0x71),
+        Channel::G => Color32::from_rgb(0x4a, 0xde, 0x80),
+        Channel::B => Color32::from_rgb(0x60, 0xa5, 0xfa),
+    }
+}
+
+/// Interactive tone-curve editor.
+fn curve_editor(ui: &mut egui::Ui, points: &mut Vec<[f32; 2]>, hist: Option<&[u32; 256]>, color: Color32, drag: &mut Option<usize>) {
+    let side = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click_and_drag());
+    let p = ui.painter_at(rect.expand(6.0));
+    p.rect(rect, 6.0, theme::BG, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+    let to_screen = |q: [f32; 2]| pos2(rect.left() + q[0] * rect.width(), rect.bottom() - q[1] * rect.height());
+    let from_screen = |s: Pos2| [((s.x - rect.left()) / rect.width()).clamp(0.0, 1.0), ((rect.bottom() - s.y) / rect.height()).clamp(0.0, 1.0)];
+
+    if let Some(h) = hist {
+        let max = h.iter().map(|&v| (v as f32).sqrt()).fold(1.0, f32::max);
+        let bw = rect.width() / 256.0;
+        for (i, &v) in h.iter().enumerate() {
+            let hh = (v as f32).sqrt() / max * rect.height() * 0.9;
+            if hh > 0.5 {
+                let x = rect.left() + i as f32 * bw;
+                p.rect_filled(Rect::from_min_max(pos2(x, rect.bottom() - hh), pos2(x + bw + 0.5, rect.bottom())), 0.0, color.gamma_multiply(0.12));
+            }
+        }
+    }
+    for i in 1..4 {
+        let f = i as f32 / 4.0;
+        let grid = Stroke::new(1.0, theme::BORDER.gamma_multiply(0.7));
+        p.line_segment([pos2(rect.left() + f * rect.width(), rect.top()), pos2(rect.left() + f * rect.width(), rect.bottom())], grid);
+        p.line_segment([pos2(rect.left(), rect.top() + f * rect.height()), pos2(rect.right(), rect.top() + f * rect.height())], grid);
+    }
+    p.line_segment([rect.left_bottom(), rect.right_top()], Stroke::new(1.0, theme::MUTED.gamma_multiply(0.35)));
+
+    // Interaction.
+    let hit = |pos: Pos2, pts: &[[f32; 2]]| {
+        pts.iter().enumerate().map(|(i, q)| (i, to_screen(*q).distance(pos))).filter(|(_, d)| *d < 10.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
+    };
+    if let Some(pos) = resp.interact_pointer_pos() {
+        if resp.drag_started() || (resp.clicked() && drag.is_none()) {
+            *drag = hit(pos, points).or_else(|| {
+                let q = from_screen(pos);
+                let i = points.partition_point(|p| p[0] < q[0]);
+                let free = (i == 0 || q[0] - points[i - 1][0] > 0.02) && (i == points.len() || points[i][0] - q[0] > 0.02);
+                free.then(|| {
+                    points.insert(i, q);
+                    i
+                })
+            });
+        }
+        if let Some(i) = *drag
+            && i < points.len()
+            && (resp.dragged() || resp.drag_started())
+        {
+            let q = from_screen(pos);
+            let lo = if i == 0 { 0.0 } else { points[i - 1][0] + 0.01 };
+            let hi = if i + 1 == points.len() { 1.0 } else { points[i + 1][0] - 0.01 };
+            points[i] = [q[0].clamp(lo, hi.max(lo)), q[1]];
+        }
+    }
+    if resp.drag_stopped() || resp.clicked() {
+        *drag = None;
+    }
+    if resp.secondary_clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+        && let Some(i) = hit(pos, points)
+        && points.len() > 2
+    {
+        points.remove(i);
+    }
+
+    let table = adjust::curve_table(points, 129);
+    let line: Vec<Pos2> = table.iter().enumerate().map(|(i, &y)| to_screen([i as f32 / 128.0, y])).collect();
+    p.add(egui::Shape::line(line, Stroke::new(2.0, color)));
+    let hovered = resp.hover_pos().and_then(|pos| hit(pos, points));
+    for (i, q) in points.iter().enumerate() {
+        let active = *drag == Some(i) || hovered == Some(i);
+        p.circle(to_screen(*q), if active { 6.0 } else { 4.5 }, if active { theme::ACCENT } else { theme::BG }, Stroke::new(1.5, color));
+    }
+    if let Some(i) = drag.or(hovered)
+        && let Some(q) = points.get(i)
+    {
+        p.text(rect.left_top() + vec2(8.0, 6.0), egui::Align2::LEFT_TOP, format!("{:.0} → {:.0}", q[0] * 255.0, q[1] * 255.0), egui::FontId::proportional(12.0), theme::MUTED);
+    }
+}
+
 fn accent_button(text: &str, size: Vec2) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text).strong().color(Color32::WHITE))
         .min_size(size)
@@ -1233,6 +1947,104 @@ fn chip(painter: &egui::Painter, anchor: Pos2, text: &str, right: bool) {
     painter.galley(r.min + vec2(8.0, 4.0), galley, Color32::WHITE);
 }
 
+/// Before/after compare view with a draggable split, scroll zoom and drag pan. Returns a painter
+/// clipped to the image area for overlays, or `None` while nothing is shown yet.
+#[allow(clippy::too_many_arguments)]
+fn draw_compare(
+    ui: &mut egui::Ui,
+    area: Rect,
+    resp: &egui::Response,
+    view: &mut View,
+    before: Option<Result<&Anim, &str>>,
+    after: Option<&Anim>,
+    labels: (&str, &str),
+    loading_after: bool,
+) -> Option<egui::Painter> {
+    let ctx = ui.ctx().clone();
+    let before = match before {
+        None => {
+            spinner_at(ui, area);
+            return None;
+        }
+        Some(Err(e)) => {
+            error_at(ui, area, e);
+            return None;
+        }
+        Some(Ok(a)) => a,
+    };
+
+    // Fit the image into the area, keeping aspect.
+    let aspect = after.map_or(before.aspect(), Anim::aspect);
+    let inner = area.shrink(8.0);
+    let mut size = vec2(inner.width(), inner.width() / aspect);
+    if size.y > inner.height() {
+        size = vec2(inner.height() * aspect, inner.height());
+    }
+    let img = Rect::from_center_size(inner.center(), size);
+
+    // Zoom (scroll wheel) around the cursor and pan (drag).
+    let v = 1.0 / view.zoom;
+    if resp.hovered()
+        && let Some(p) = resp.hover_pos()
+    {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll != 0.0 {
+            let rel = (p - img.min) / img.size();
+            let uv = view.center - Vec2::splat(v / 2.0) + rel * v;
+            view.zoom = (view.zoom * (scroll * 0.004).exp()).clamp(1.0, 32.0);
+            let v = 1.0 / view.zoom;
+            view.center = uv - rel * v + Vec2::splat(v / 2.0);
+        }
+    }
+    let split_x = img.left() + view.split * img.width();
+    if resp.drag_started() {
+        view.dragging_split = after.is_some() && resp.interact_pointer_pos().is_some_and(|p| (p.x - split_x).abs() < 14.0);
+    }
+    if resp.dragged() {
+        if view.dragging_split {
+            if let Some(p) = resp.interact_pointer_pos() {
+                view.split = ((p.x - img.left()) / img.width()).clamp(0.0, 1.0);
+            }
+        } else {
+            view.center -= resp.drag_delta() / img.size() / view.zoom;
+        }
+    }
+    if resp.double_clicked() {
+        view.zoom = 1.0;
+    }
+    let v = 1.0 / view.zoom;
+    view.center = vec2(view.center.x.clamp(v / 2.0, 1.0 - v / 2.0), view.center.y.clamp(v / 2.0, 1.0 - v / 2.0));
+    let uv = Rect::from_center_size(pos2(view.center.x, view.center.y), Vec2::splat(v));
+
+    let painter = ui.painter().with_clip_rect(area);
+    match after {
+        None => {
+            painter.image(before.current(&ctx).id(), img, uv, Color32::WHITE);
+            chip(&painter, img.left_top() + vec2(8.0, 8.0), labels.0, false);
+            if loading_after {
+                spinner_at(ui, Rect::from_center_size(img.center(), vec2(40.0, 40.0)));
+            }
+        }
+        Some(after) => {
+            let split_x = img.left() + view.split * img.width();
+            let left = Rect::from_min_max(img.min, pos2(split_x, img.max.y));
+            let right = Rect::from_min_max(pos2(split_x, img.min.y), img.max);
+            painter.with_clip_rect(left.intersect(area)).image(before.current(&ctx).id(), img, uv, Color32::WHITE);
+            painter.with_clip_rect(right.intersect(area)).image(after.current(&ctx).id(), img, uv, Color32::WHITE);
+            painter.line_segment([pos2(split_x, img.top()), pos2(split_x, img.bottom())], Stroke::new(2.0, Color32::WHITE));
+            let knob = pos2(split_x, img.center().y);
+            painter.circle(knob, 13.0, theme::ACCENT, Stroke::new(2.0, Color32::WHITE));
+            painter.text(knob, egui::Align2::CENTER_CENTER, "⇔", egui::FontId::proportional(14.0), Color32::WHITE);
+            chip(&painter, img.left_top() + vec2(8.0, 8.0), labels.0, false);
+            chip(&painter, pos2(img.right() - 8.0, img.top() + 8.0), labels.1, true);
+            if resp.hovered() && resp.hover_pos().is_some_and(|p| (p.x - split_x).abs() < 14.0) {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+        }
+    }
+    Some(painter)
+}
+
 fn spinner_at(ui: &mut egui::Ui, rect: Rect) {
     ui.put(Rect::from_center_size(rect.center(), vec2(32.0, 32.0)), egui::Spinner::new().size(32.0));
 }
@@ -1244,6 +2056,75 @@ fn error_at(ui: &egui::Ui, rect: Rect, e: &str) {
 fn spawn_gpu_probe(engine: &Engine, tx: &Tx) {
     let (engine, tx) = (engine.clone(), tx.clone());
     std::thread::spawn(move || tx.send(Msg::Gpus(engine.list_gpus())));
+}
+
+/// Background thread that renders live edit previews, always skipping to the newest request.
+/// It ends when the app (holding the sender) is dropped.
+fn spawn_renderer(tx: &Tx) -> Sender<RenderRequest> {
+    let (req_tx, req_rx) = channel::<RenderRequest>();
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        while let Ok(mut req) = req_rx.recv() {
+            while let Ok(newer) = req_rx.try_recv() {
+                req = newer;
+            }
+            let (before, after) = render_live(&req);
+            let to_color = |img: RgbaImage| ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+            tx.send(Msg::Rendered { id: req.id, generation: req.generation, before: to_color(before), after: to_color(after) });
+        }
+    });
+    req_tx
+}
+
+/// Returns (original with only the rotation/flip applied, fully edited image).
+fn render_live(req: &RenderRequest) -> (RgbaImage, RgbaImage) {
+    let pre = &req.edits.pre;
+    let before = pre.transform_only().apply((*req.source).clone(), 1.0);
+    // Pixels of the final export, to scale radii so the preview matches it.
+    let (fw, fh) = pre.output_size(req.full.0, req.full.1);
+    let export_long = (fw.max(fh) * req.scale).max(1) as f32;
+    let after = match &req.ai {
+        Some(ai) => req.edits.post.apply((**ai).clone(), ai.width().max(ai.height()) as f32 / export_long),
+        None => {
+            let src_scale = req.source.width() as f32 / req.full.0.max(1) as f32;
+            let img = pre.apply((*req.source).clone(), src_scale);
+            let s = img.width().max(img.height()) as f32 / export_long;
+            req.edits.post.apply(img, s)
+        }
+    };
+    (before, after)
+}
+
+/// Decodes the selected image (first frame for GIFs) at live-edit size.
+fn spawn_live_source(id: usize, path: PathBuf, is_gif: bool, tx: &Tx) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let src = (|| -> anyhow::Result<LiveSource> {
+            let img = if is_gif {
+                let mut frames = GifDecoder::new(std::io::BufReader::new(std::fs::File::open(&path)?))?.into_frames();
+                frames.next().ok_or_else(|| anyhow::anyhow!("GIF has no frames"))??.into_buffer()
+            } else {
+                pipeline::open_image(&path)?.into_rgba8()
+            };
+            let full = img.dimensions();
+            let image = fit_within(img, LIVE_SIZE);
+            let histograms = Box::new(adjust::histograms(&image));
+            Ok(LiveSource { id, image: Arc::new(image), full, is_gif, histograms })
+        })()
+        .map_err(|e| format!("{e:#}"));
+        tx.send(Msg::LiveSource { id, src });
+    });
+}
+
+/// Downscales so the longest side is at most `max`.
+fn fit_within(img: RgbaImage, max: u32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    if w.max(h) <= max {
+        return img;
+    }
+    let s = max as f32 / w.max(h) as f32;
+    let (nw, nh) = (((w as f32 * s).round() as u32).max(1), ((h as f32 * s).round() as u32).max(1));
+    image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Lanczos3)
 }
 
 /// Loads an image (or every GIF frame) downscaled to a texture-friendly size.

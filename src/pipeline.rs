@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -12,10 +13,11 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::imageops::FilterType;
-use image::{AnimationDecoder, DynamicImage, ImageFormat, ImageReader};
+use image::{AnimationDecoder, DynamicImage, ImageFormat, ImageReader, RgbaImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::adjust::Edits;
 use crate::animenc::{self, AnimFrame};
 use crate::engine::{Engine, Model, RunOptions};
 
@@ -82,7 +84,7 @@ impl Smoothing {
         }
     }
 
-    fn sigma(self) -> Option<f32> {
+    pub fn sigma(self) -> Option<f32> {
         match self {
             Smoothing::Off => None,
             Smoothing::Light => Some(0.6),
@@ -239,24 +241,36 @@ impl Drop for WorkDir {
     }
 }
 
-/// Processes `items` (id, path) and reports through `emit`. Blocks until done.
-pub fn run(
-    engine: &Engine,
-    items: Vec<(usize, PathBuf)>,
-    settings: &Settings,
-    cancel: &AtomicBool,
-    emit: &(dyn Fn(Event) + Sync),
-) {
+/// One file to process.
+pub struct WorkItem {
+    pub id: usize,
+    pub path: PathBuf,
+    pub edits: Arc<Edits>,
+    /// Replace an existing output even when `skip_existing` is set (e.g. after re-editing).
+    pub overwrite: bool,
+    /// Write here instead of the default output path; the extension picks the format.
+    pub output: Option<PathBuf>,
+}
+
+struct Task {
+    id: usize,
+    path: PathBuf,
+    out: PathBuf,
+    edits: Arc<Edits>,
+}
+
+/// Processes `items` and reports through `emit`. Blocks until done.
+pub fn run(engine: &Engine, items: Vec<WorkItem>, settings: &Settings, cancel: &AtomicBool, emit: &(dyn Fn(Event) + Sync)) {
     let mut stills = Vec::new();
     let mut gifs = Vec::new();
-    for (id, path) in items {
-        let out = output_path(&path, settings);
-        if settings.skip_existing && out.exists() {
+    for WorkItem { id, path, edits, overwrite, output } in items {
+        let out = output.unwrap_or_else(|| output_path(&path, settings));
+        if settings.skip_existing && !overwrite && out.exists() {
             emit(Event::Skipped { id, output: out });
         } else if is_gif(&path) {
-            gifs.push((id, path, out));
+            gifs.push(Task { id, path, out, edits });
         } else {
-            stills.push((id, path, out));
+            stills.push(Task { id, path, out, edits });
         }
     }
 
@@ -265,20 +279,20 @@ pub fn run(
             break;
         }
         if let Err(e) = run_stills(engine, chunk, settings, cancel, emit) {
-            for (id, ..) in chunk {
-                emit(Event::Failed(*id, format!("{e:#}")));
+            for t in chunk {
+                emit(Event::Failed(t.id, format!("{e:#}")));
             }
         }
     }
 
-    for (id, path, out) in &gifs {
+    for t in &gifs {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         let start = Instant::now();
-        match run_gif(engine, *id, path, out, settings, cancel, emit) {
-            Ok(size) => emit(Event::Done { id: *id, output: out.clone(), size, secs: start.elapsed().as_secs_f32() }),
-            Err(e) => emit(Event::Failed(*id, format!("{e:#}"))),
+        match run_gif(engine, t, settings, cancel, emit) {
+            Ok(size) => emit(Event::Done { id: t.id, output: t.out.clone(), size, secs: start.elapsed().as_secs_f32() }),
+            Err(e) => emit(Event::Failed(t.id, format!("{e:#}"))),
         }
     }
 
@@ -287,7 +301,7 @@ pub fn run(
 
 fn run_stills(
     engine: &Engine,
-    chunk: &[(usize, PathBuf, PathBuf)],
+    chunk: &[Task],
     settings: &Settings,
     cancel: &AtomicBool,
     emit: &(dyn Fn(Event) + Sync),
@@ -296,18 +310,24 @@ fn run_stills(
     let work = WorkDir::new()?;
 
     // Stage inputs under index names. The engine reads jpg/png/webp itself (named by their real
-    // format, not their extension); anything else is converted to PNG first.
+    // format, not their extension); anything else, or anything with pre-upscale edits, is
+    // converted to PNG first.
     let staged: Vec<Option<(u32, u32)>> = chunk
         .par_iter()
         .enumerate()
-        .map(|(k, (id, path, _))| {
+        .map(|(k, Task { id, path, edits, .. })| {
             let res = (|| -> Result<(u32, u32)> {
                 let (format, dims) = probe(path).context("reading image")?;
+                if !edits.pre.is_identity() {
+                    return stage_png(path, edits, &work.input(), k);
+                }
                 match format {
                     Some(ImageFormat::Jpeg) => link_or_copy(path, &work.input().join(format!("{k:05}.jpg")))?,
                     Some(ImageFormat::Png) => link_or_copy(path, &work.input().join(format!("{k:05}.png")))?,
                     Some(ImageFormat::WebP) => link_or_copy(path, &work.input().join(format!("{k:05}.webp")))?,
-                    _ => stage_png(path, &work.input(), k)?,
+                    _ => {
+                        stage_png(path, edits, &work.input(), k)?;
+                    }
                 }
                 Ok(dims)
             })();
@@ -325,18 +345,18 @@ fn run_stills(
     if count == 0 {
         return Ok(());
     }
-    for ((id, ..), dims) in chunk.iter().zip(&staged) {
+    for (t, dims) in chunk.iter().zip(&staged) {
         if dims.is_some() {
-            emit(Event::Progress(*id, 0.0));
+            emit(Event::Progress(t.id, 0.0));
         }
     }
 
     let opts = settings.run_options(settings.model);
     let mut log = engine.run_dir(&work.input(), &work.output(), &opts, cancel, |done| {
         let frac = done as f32 / count as f32 * 0.9;
-        for ((id, ..), dims) in chunk.iter().zip(&staged) {
+        for (t, dims) in chunk.iter().zip(&staged) {
             if dims.is_some() {
-                emit(Event::Progress(*id, frac));
+                emit(Event::Progress(t.id, frac));
             }
         }
     })?;
@@ -348,7 +368,7 @@ fn run_stills(
         .collect();
     if !missing.is_empty() {
         let retry = WorkDir::new()?;
-        let ok: Vec<usize> = missing.par_iter().copied().filter(|&k| stage_png(&chunk[k].1, &retry.input(), k).is_ok()).collect();
+        let ok: Vec<usize> = missing.par_iter().copied().filter(|&k| stage_png(&chunk[k].path, &chunk[k].edits, &retry.input(), k).is_ok()).collect();
         if !ok.is_empty() {
             log = engine.run_dir(&retry.input(), &retry.output(), &opts, cancel, |_| {})?;
             for k in ok {
@@ -360,7 +380,7 @@ fn run_stills(
     let engine_error = crate::engine::error_lines(&log);
 
     let per_item = start.elapsed().as_secs_f32() / count as f32;
-    chunk.par_iter().zip(&staged).enumerate().for_each(|(k, ((id, _, out), dims))| {
+    chunk.par_iter().zip(&staged).enumerate().for_each(|(k, (Task { id, out, edits, .. }, dims))| {
         let Some((w, h)) = *dims else { return };
         let up = work.output().join(format!("{k:05}.png"));
         let res = (|| -> Result<(u32, u32)> {
@@ -372,6 +392,11 @@ fn run_stills(
             }
             let img = image::open(&up)?;
             let img = fit(img, w * settings.scale, h * settings.scale);
+            let img = if edits.post.is_identity() {
+                img
+            } else {
+                DynamicImage::ImageRgba8(edits.post.apply(img.into_rgba8(), 1.0))
+            };
             let size = (img.width(), img.height());
             save_still(&img, out, settings)?;
             Ok(size)
@@ -393,10 +418,35 @@ fn fit(img: DynamicImage, w: u32, h: u32) -> DynamicImage {
     }
 }
 
-/// Decodes any supported image and writes it as an 8-bit RGBA PNG the engine can read.
-fn stage_png(src: &Path, dir: &Path, k: usize) -> Result<()> {
-    open_image(src)?.into_rgba8().save(dir.join(format!("{k:05}.png")))?;
-    Ok(())
+/// Decodes any supported image, applies the pre-upscale edits and writes it as an 8-bit RGBA PNG
+/// the engine can read. Returns the staged size.
+fn stage_png(src: &Path, edits: &Edits, dir: &Path, k: usize) -> Result<(u32, u32)> {
+    let img = edits.pre.apply(open_image(src)?.into_rgba8(), 1.0);
+    img.save(dir.join(format!("{k:05}.png")))?;
+    Ok(img.dimensions())
+}
+
+/// Upscales one in-memory image (for live previews) and returns it at `scale`× size. The work
+/// folder is removed before returning.
+pub fn upscale_image(
+    engine: &Engine,
+    img: &RgbaImage,
+    model: Model,
+    settings: &Settings,
+    smoothing: Option<f32>,
+    cancel: &AtomicBool,
+) -> Result<RgbaImage> {
+    let work = WorkDir::new()?;
+    match smoothing {
+        Some(s) => image::imageops::blur(img, s).save(work.input().join("0.png"))?,
+        None => img.save(work.input().join("0.png"))?,
+    }
+    let log = engine.run_dir(&work.input(), &work.output(), &settings.run_options(model), cancel, |_| {})?;
+    let up = work.output().join("0.png");
+    if !up.exists() {
+        bail!("the upscaler failed: {}", crate::engine::error_lines(&log));
+    }
+    Ok(fit(image::open(up)?, img.width() * settings.scale, img.height() * settings.scale).into_rgba8())
 }
 
 fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
@@ -429,7 +479,7 @@ fn write_atomic(out: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<(
 fn save_still(img: &DynamicImage, out: &Path, s: &Settings) -> Result<()> {
     write_atomic(out, |w| {
         match ext_of(out).as_str() {
-            "jpg" => {
+            "jpg" | "jpeg" => {
                 let rgb = img.to_rgb8();
                 JpegEncoder::new_with_quality(w, s.jpeg_quality).encode_image(&rgb)?;
             }
@@ -443,15 +493,9 @@ fn save_still(img: &DynamicImage, out: &Path, s: &Settings) -> Result<()> {
     })
 }
 
-fn run_gif(
-    engine: &Engine,
-    id: usize,
-    path: &Path,
-    out: &Path,
-    settings: &Settings,
-    cancel: &AtomicBool,
-    emit: &(dyn Fn(Event) + Sync),
-) -> Result<(u32, u32)> {
+fn run_gif(engine: &Engine, task: &Task, settings: &Settings, cancel: &AtomicBool, emit: &(dyn Fn(Event) + Sync)) -> Result<(u32, u32)> {
+    let Task { id, path, out, edits } = task;
+    let id = *id;
     emit(Event::Progress(id, 0.0));
     let decoder = GifDecoder::new(BufReader::new(File::open(path)?)).context("opening GIF")?;
     let raw = decoder.into_frames().collect_frames().context("decoding GIF")?;
@@ -465,6 +509,7 @@ fn run_gif(
         let (n, d) = f.delay().numer_denom_ms();
         let ms = n / d.max(1);
         let buf = f.into_buffer();
+        let buf = if edits.pre.is_identity() { buf } else { edits.pre.apply(buf, 1.0) };
         match frames.last_mut() {
             Some((prev, delay)) if *prev == buf => *delay += ms,
             _ => frames.push((buf, ms)),
@@ -472,7 +517,8 @@ fn run_gif(
     }
     let (w, h) = frames[0].0.dimensions();
     let (tw, th) = (w * settings.scale, h * settings.scale);
-    if settings.anim_format == AnimFormat::Gif && (tw > u16::MAX as u32 || th > u16::MAX as u32) {
+    let webp = ext_of(out) == "webp";
+    if !webp && (tw > u16::MAX as u32 || th > u16::MAX as u32) {
         bail!("output would exceed the GIF size limit of 65535px");
     }
     let transparent = frames.iter().any(|(f, _)| f.pixels().any(|p| p.0[3] < 255));
@@ -499,6 +545,9 @@ fn run_gif(
             let up = image::open(work.output().join(format!("{k:05}.png")))
                 .with_context(|| format!("frame {k} was not upscaled"))?;
             let mut rgba = fit(up, tw, th).into_rgba8();
+            if !edits.post.is_identity() {
+                rgba = edits.post.apply(rgba, 1.0);
+            }
             for p in rgba.pixels_mut() {
                 if !transparent || p.0[3] >= 128 {
                     p.0[3] = 255;
@@ -515,9 +564,12 @@ fn run_gif(
     }
     emit(Event::Progress(id, 0.75));
 
-    write_atomic(out, |w| match settings.anim_format {
-        AnimFormat::Gif => animenc::encode_gif(w, &upscaled, &|p| emit(Event::Progress(id, 0.75 + p * 0.24))),
-        AnimFormat::Webp => animenc::encode_webp(w, &upscaled, settings.webp_quality as f32),
+    write_atomic(out, |w| {
+        if webp {
+            animenc::encode_webp(w, &upscaled, settings.webp_quality as f32)
+        } else {
+            animenc::encode_gif(w, &upscaled, &|p| emit(Event::Progress(id, 0.75 + p * 0.24)))
+        }
     })?;
     Ok((tw, th))
 }
