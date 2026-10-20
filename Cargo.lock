@@ -3598,6 +3598,7 @@ dependencies = [
  "signal-hook",
  "ureq",
  "webp-animation",
+ "winit",
  "zip",
 ]
 

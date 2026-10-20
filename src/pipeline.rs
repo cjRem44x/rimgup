@@ -12,7 +12,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::imageops::FilterType;
-use image::{AnimationDecoder, DynamicImage};
+use image::{AnimationDecoder, DynamicImage, ImageFormat, ImageReader};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -146,6 +146,19 @@ pub enum Event {
     Skipped { id: usize, output: PathBuf },
     Failed(usize, String),
     Finished { cancelled: bool },
+}
+
+/// Opens an image by its contents rather than its extension, since downloaded files are often
+/// misnamed (e.g. a WebP or PNG saved as `.jpg`).
+pub fn open_image(path: &Path) -> Result<DynamicImage> {
+    Ok(ImageReader::open(path)?.with_guessed_format()?.decode()?)
+}
+
+/// The real format and dimensions of an image file.
+fn probe(path: &Path) -> Result<(Option<ImageFormat>, (u32, u32))> {
+    let reader = ImageReader::open(path)?.with_guessed_format()?;
+    let format = reader.format();
+    Ok((format, reader.into_dimensions()?))
 }
 
 pub fn is_gif(path: &Path) -> bool {
@@ -282,19 +295,19 @@ fn run_stills(
     let start = Instant::now();
     let work = WorkDir::new()?;
 
-    // Stage inputs under index names. The engine reads jpg/png/webp itself; anything else is
-    // converted to PNG first.
+    // Stage inputs under index names. The engine reads jpg/png/webp itself (named by their real
+    // format, not their extension); anything else is converted to PNG first.
     let staged: Vec<Option<(u32, u32)>> = chunk
         .par_iter()
         .enumerate()
         .map(|(k, (id, path, _))| {
             let res = (|| -> Result<(u32, u32)> {
-                let dims = image::image_dimensions(path).context("reading image")?;
-                let ext = ext_of(path);
-                if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
-                    link_or_copy(path, &work.input().join(format!("{k:05}.{ext}")))?;
-                } else {
-                    image::open(path)?.save(work.input().join(format!("{k:05}.png")))?;
+                let (format, dims) = probe(path).context("reading image")?;
+                match format {
+                    Some(ImageFormat::Jpeg) => link_or_copy(path, &work.input().join(format!("{k:05}.jpg")))?,
+                    Some(ImageFormat::Png) => link_or_copy(path, &work.input().join(format!("{k:05}.png")))?,
+                    Some(ImageFormat::WebP) => link_or_copy(path, &work.input().join(format!("{k:05}.webp")))?,
+                    _ => stage_png(path, &work.input(), k)?,
                 }
                 Ok(dims)
             })();
@@ -318,7 +331,8 @@ fn run_stills(
         }
     }
 
-    engine.run_dir(&work.input(), &work.output(), &settings.run_options(settings.model), cancel, |done| {
+    let opts = settings.run_options(settings.model);
+    let mut log = engine.run_dir(&work.input(), &work.output(), &opts, cancel, |done| {
         let frac = done as f32 / count as f32 * 0.9;
         for ((id, ..), dims) in chunk.iter().zip(&staged) {
             if dims.is_some() {
@@ -327,13 +341,34 @@ fn run_stills(
         }
     })?;
 
+    // The engine's own decoder rejects some files our decoder accepts (unusual JPEG/PNG/WebP
+    // variants). Retry those once as plain RGBA PNGs.
+    let missing: Vec<usize> = (0..chunk.len())
+        .filter(|&k| staged[k].is_some() && !work.output().join(format!("{k:05}.png")).exists())
+        .collect();
+    if !missing.is_empty() {
+        let retry = WorkDir::new()?;
+        let ok: Vec<usize> = missing.par_iter().copied().filter(|&k| stage_png(&chunk[k].1, &retry.input(), k).is_ok()).collect();
+        if !ok.is_empty() {
+            log = engine.run_dir(&retry.input(), &retry.output(), &opts, cancel, |_| {})?;
+            for k in ok {
+                let name = format!("{k:05}.png");
+                let _ = std::fs::rename(retry.output().join(&name), work.output().join(&name));
+            }
+        }
+    }
+    let engine_error = crate::engine::error_lines(&log);
+
     let per_item = start.elapsed().as_secs_f32() / count as f32;
     chunk.par_iter().zip(&staged).enumerate().for_each(|(k, ((id, _, out), dims))| {
         let Some((w, h)) = *dims else { return };
         let up = work.output().join(format!("{k:05}.png"));
         let res = (|| -> Result<(u32, u32)> {
             if !up.exists() {
-                bail!("the upscaler could not decode this image");
+                if engine_error.is_empty() {
+                    bail!("the upscaler produced no output for this image");
+                }
+                bail!("the upscaler failed: {engine_error}");
             }
             let img = image::open(&up)?;
             let img = fit(img, w * settings.scale, h * settings.scale);
@@ -356,6 +391,12 @@ fn fit(img: DynamicImage, w: u32, h: u32) -> DynamicImage {
     } else {
         img.resize_exact(w, h, FilterType::Lanczos3)
     }
+}
+
+/// Decodes any supported image and writes it as an 8-bit RGBA PNG the engine can read.
+fn stage_png(src: &Path, dir: &Path, k: usize) -> Result<()> {
+    open_image(src)?.into_rgba8().save(dir.join(format!("{k:05}.png")))?;
+    Ok(())
 }
 
 fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {

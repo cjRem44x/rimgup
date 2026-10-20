@@ -287,7 +287,8 @@ impl Engine {
         cmd
     }
 
-    /// Upscales every image in `input_dir` into `output_dir` (as `<stem>.png`).
+    /// Upscales every image in `input_dir` into `output_dir` (as `<stem>.png`) and returns the
+    /// engine log.
     ///
     /// `progress` is polled periodically with the number of finished output files.
     pub fn run_dir(
@@ -297,7 +298,7 @@ impl Engine {
         opts: &RunOptions,
         cancel: &AtomicBool,
         mut progress: impl FnMut(usize),
-    ) -> Result<()> {
+    ) -> Result<String> {
         std::fs::create_dir_all(output_dir)?;
         let mut child = self.command(input_dir, output_dir, opts).spawn().context("starting Real-ESRGAN")?;
         let stderr = collect_stderr(&mut child);
@@ -319,7 +320,7 @@ impl Engine {
                     bail!("Real-ESRGAN exited with {status}: {}", error_lines(&log));
                 }
                 progress(std::fs::read_dir(output_dir).map(|d| d.count()).unwrap_or(0));
-                return Ok(());
+                return Ok(log);
             }
             std::thread::sleep(Duration::from_millis(100));
         }

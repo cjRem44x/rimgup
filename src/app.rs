@@ -29,6 +29,14 @@ pub fn run(initial: Vec<PathBuf>) -> eframe::Result {
             .with_inner_size([1320.0, 820.0])
             .with_min_inner_size([960.0, 600.0])
             .with_drag_and_drop(true),
+        event_loop_builder: Some(Box::new(|builder| {
+            // winit has no file drag-and-drop on Wayland, so run through XWayland when it is
+            // available. RIMGUP_WAYLAND=1 opts back into native Wayland.
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            if std::env::var_os("DISPLAY").is_some() && std::env::var_os("RIMGUP_WAYLAND").is_none() {
+                builder.with_x11();
+            }
+        })),
         ..Default::default()
     };
     eframe::run_native("rimgup", options, Box::new(|cc| {
@@ -459,7 +467,7 @@ impl App {
         }
         item.thumb_requested = true;
         let (id, path, tx) = (item.id, item.path.clone(), self.tx.clone());
-        rayon::spawn(move || match image::open(&path) {
+        rayon::spawn(move || match pipeline::open_image(&path) {
             Ok(img) => {
                 let dims = (img.width(), img.height());
                 let t = img.thumbnail(THUMB, THUMB).into_rgba8();
@@ -1271,7 +1279,7 @@ fn load_preview_frames(path: &Path) -> anyhow::Result<Vec<(ColorImage, f64)>> {
             })
             .collect())
     } else {
-        let img = image::open(path)?;
+        let img = pipeline::open_image(path)?;
         let img = if img.width().max(img.height()) > 4096 { img.thumbnail(4096, 4096) } else { img };
         Ok(vec![(to_color(img.into_rgba8()), 0.0)])
     }
