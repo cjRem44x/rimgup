@@ -1664,8 +1664,9 @@ impl eframe::App for App {
             .frame(pad(16, 8).stroke(Stroke::new(1.0, theme::BORDER)))
             .show(ui, |ui| self.bottom_bar(ui));
         egui::Panel::left("settings")
-            .resizable(false)
-            .exact_size(300.0)
+            .resizable(true)
+            .default_size(360.0)
+            .size_range(300.0..=720.0)
             .frame(pad(14, 8))
             .show(ui, |ui| self.settings_panel(ui));
         egui::Panel::right("preview")
@@ -1783,11 +1784,11 @@ fn row_contents(ui: &egui::Ui, rect: Rect, item: &Item) {
 
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(10.0);
-    ui.label(RichText::new(title).size(11.5).strong().color(theme::MUTED));
+    ui.label(RichText::new(title).size(12.0).strong().color(theme::MUTED));
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(12.0).color(theme::MUTED));
+    ui.label(RichText::new(text).size(12.5).color(theme::MUTED));
 }
 
 /// A button in a segmented control.
@@ -1829,9 +1830,13 @@ fn tool_section(ui: &mut egui::Ui, title: &str, modified: bool, body: impl FnOnc
 /// A labelled slider; double-clicking the label restores `default`.
 fn slider(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, default: f32, decimals: usize, suffix: &str) {
     ui.horizontal(|ui| {
-        let color = if *v != default { theme::TEXT } else { theme::MUTED };
+        let mut text = RichText::new(label).size(13.5).color(theme::TEXT);
+        if *v != default {
+            text = text.color(theme::ACCENT_TEXT).strong();
+        }
+        let label_w = (ui.available_width() * 0.32).clamp(90.0, 170.0);
         let resp = ui
-            .add_sized([84.0, 20.0], egui::Label::new(RichText::new(label).size(13.0).color(color)).sense(Sense::click()).truncate())
+            .add_sized([label_w, 22.0], egui::Label::new(text).sense(Sense::click()).truncate())
             .on_hover_text("Double-click to reset");
         if resp.double_clicked() {
             *v = default;

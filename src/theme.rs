@@ -8,7 +8,9 @@ pub const CARD: Color32 = Color32::from_rgb(0x1d, 0x21, 0x2b);
 pub const CARD_HOVER: Color32 = Color32::from_rgb(0x25, 0x2a, 0x36);
 pub const BORDER: Color32 = Color32::from_rgb(0x2a, 0x2f, 0x3c);
 pub const TEXT: Color32 = Color32::from_rgb(0xe6, 0xe8, 0xee);
-pub const MUTED: Color32 = Color32::from_rgb(0x8b, 0x92, 0xa5);
+pub const MUTED: Color32 = Color32::from_rgb(0xa3, 0xaa, 0xbc);
+/// Accent tuned for text on dark cards.
+pub const ACCENT_TEXT: Color32 = Color32::from_rgb(0xb3, 0x9d, 0xfb);
 pub const ACCENT: Color32 = Color32::from_rgb(0x8b, 0x5c, 0xf6);
 pub const ACCENT_DIM: Color32 = Color32::from_rgb(0x3b, 0x2c, 0x6b);
 pub const GOOD: Color32 = Color32::from_rgb(0x34, 0xd3, 0x99);
@@ -31,7 +33,8 @@ pub fn apply(ctx: &egui::Context) {
     v.hyperlink_color = ACCENT;
     v.warn_fg_color = WARN;
     v.error_fg_color = BAD;
-    v.selection.bg_fill = ACCENT_DIM;
+    // Also the filled part of sliders, so it must stand out from the rail.
+    v.selection.bg_fill = Color32::from_rgb(0x6d, 0x4b, 0xd8);
     v.selection.stroke = Stroke::new(1.0, ACCENT);
     v.slider_trailing_fill = true;
 
@@ -51,7 +54,10 @@ pub fn apply(ctx: &egui::Context) {
     }
     w.hovered.bg_stroke = Stroke::new(1.0, ACCENT.gamma_multiply(0.6));
     w.active.bg_stroke = Stroke::new(1.0, ACCENT);
-    w.inactive.bg_fill = Color32::from_rgb(0x2a, 0x2f, 0x3c);
+    // Slider rails and checkboxes: visibly lighter than the cards they sit on.
+    w.inactive.bg_fill = Color32::from_rgb(0x3a, 0x41, 0x52);
+    w.inactive.fg_stroke = Stroke::new(1.5, TEXT);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
 
     let s = &mut style.spacing;
     s.item_spacing = Vec2::new(8.0, 8.0);
