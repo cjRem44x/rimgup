@@ -72,6 +72,7 @@ pub enum Mode {
 /// Redraw choices. Kept in memory only, so every launch starts with redraw off.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
+    /// Redraw stills as part of upscaling.
     pub enabled: bool,
     pub mode: Mode,
     pub prompt: String,
@@ -103,17 +104,19 @@ impl Options {
     }
 
     /// File name part for these options (`_redraw-1a2b`), so results made with other prompts or
-    /// seeds are neither overwritten nor mistaken for this one. Empty when redraw is off.
-    pub fn suffix(&self) -> String {
-        if !self.enabled {
-            return String::new();
-        }
+    /// seeds are neither overwritten nor mistaken for this one.
+    pub fn tag(&self) -> String {
         let name = match self.mode {
             Mode::Restore => "redraw",
             Mode::Edit => "edit",
         };
         let hash = Sha256::digest(format!("{}\0{}\0{}", self.prompt(), self.seed, self.matches_colors()));
         format!("_{name}-{:02x}{:02x}", hash[0], hash[1])
+    }
+
+    /// The tag for upscaled files: empty unless images are redrawn before upscaling.
+    pub fn suffix(&self) -> String {
+        if self.enabled { self.tag() } else { String::new() }
     }
 }
 

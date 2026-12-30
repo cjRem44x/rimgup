@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use anyhow::{Result, bail};
 
 use engine::{Engine, Model};
-use pipeline::{AnimFormat, Event, Settings, Smoothing};
+use pipeline::{AnimFormat, Event, Settings, Smoothing, Step};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -41,9 +41,9 @@ pub fn on_terminate(f: impl Fn() + Send + 'static) {
 }
 
 const USAGE: &str = "usage: rimgup --cli [-m MODEL] [-g GIF_MODEL] [-s 2|3|4] [-o OUT_DIR] [--webp] \
-[--smooth off|light|strong] [--overwrite] [--redraw | --edit INSTRUCTION] [--seed N] [--new-colors] FILES...
+[--smooth off|light|strong] [--overwrite] [--redraw | --edit INSTRUCTION] [--seed N] [--new-colors] [--no-upscale] FILES...
 models: photo anime fast lite hifi remacri ultrasharp ultramix
---redraw cleans up stills with FLUX.2 Klein before upscaling; --edit follows an instruction (GIFs are not redrawn)";
+--redraw cleans up stills with FLUX.2 Klein before upscaling; --edit follows an instruction (GIFs are not redrawn)\n--no-upscale saves the redraw itself";
 
 fn parse_model(name: Option<&String>) -> Result<Model> {
     Ok(match name.map(String::as_str) {
@@ -63,6 +63,7 @@ fn parse_model(name: Option<&String>) -> Result<Model> {
 fn cli(args: &[String]) -> Result<()> {
     let mut settings = Settings { skip_existing: true, ..Settings::default() };
     let mut files = Vec::new();
+    let mut step = Step::Upscale;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -86,6 +87,7 @@ fn cli(args: &[String]) -> Result<()> {
                 settings.redraw.prompt = it.next().filter(|p| !p.trim().is_empty()).cloned().ok_or_else(|| anyhow::anyhow!(USAGE))?;
             }
             "--seed" => settings.redraw.seed = it.next().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!(USAGE))?,
+            "--no-upscale" => step = Step::Redraw,
             "--new-colors" => settings.redraw.keep_colors = false,
             "--overwrite" => settings.skip_existing = false,
             "-h" | "--help" => {
@@ -95,7 +97,7 @@ fn cli(args: &[String]) -> Result<()> {
             f => files.push(PathBuf::from(f)),
         }
     }
-    if files.is_empty() {
+    if files.is_empty() || (step == Step::Redraw && !settings.redraw.enabled) {
         bail!(USAGE);
     }
 
@@ -128,7 +130,18 @@ fn cli(args: &[String]) -> Result<()> {
     let items = files
         .into_iter()
         .enumerate()
-        .map(|(id, path)| pipeline::WorkItem { id, path, edits: edits.clone(), overwrite: false, output: None, redrawn: None })
+        .map(|(id, path)| pipeline::WorkItem {
+            id,
+            path,
+            edits: edits.clone(),
+            overwrite: false,
+            output: None,
+            redrawn: None,
+            source: None,
+            step,
+            redraw: settings.redraw.enabled,
+            apply: false,
+        })
         .collect();
     pipeline::run(&engine, items, &settings, &cancel, &|ev| match ev {
         Event::Done { id, output, size, secs } => {
@@ -136,7 +149,7 @@ fn cli(args: &[String]) -> Result<()> {
         }
         Event::Skipped { id, output } => println!("skip  {} ({} exists)", names[id], output.display()),
         Event::Failed(id, e) => println!("FAIL  {}: {e}", names[id]),
-        Event::Progress(..) | Event::Finished { .. } => {}
+        Event::Applied(..) | Event::Progress(..) | Event::Finished { .. } => {}
     });
     Ok(())
 }

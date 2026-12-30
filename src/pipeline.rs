@@ -148,8 +148,24 @@ impl Settings {
     }
 }
 
+/// What to do to an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The whole chain: edits before AI, optional redraw, upscale, edits after AI.
+    Upscale,
+    /// Edits before AI and a redraw, without upscaling.
+    Redraw,
+    /// Only the edits, at the original size.
+    Adjust,
+}
+
+/// Largest result kept in memory as a working image, in pixels (4 bytes each).
+const MAX_APPLY: u64 = 100_000_000;
+
 #[derive(Debug)]
 pub enum Event {
+    /// The result of a work item with `apply` set.
+    Applied(Arc<RgbaImage>),
     /// Item is being processed; fraction in 0..=1.
     Progress(usize, f32),
     Done { id: usize, output: PathBuf, size: (u32, u32), secs: f32 },
@@ -179,7 +195,7 @@ fn ext_of(path: &Path) -> String {
     path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 
-pub fn output_path(input: &Path, s: &Settings) -> PathBuf {
+pub fn output_path(input: &Path, s: &Settings, step: Step) -> PathBuf {
     let ext = if is_gif(input) {
         match s.anim_format {
             AnimFormat::Gif => "gif",
@@ -202,8 +218,13 @@ pub fn output_path(input: &Path, s: &Settings) -> PathBuf {
         .out_dir
         .clone()
         .unwrap_or_else(|| input.parent().map(Path::to_path_buf).unwrap_or_default());
-    let redraw = if is_gif(input) { String::new() } else { s.redraw.suffix() };
-    dir.join(format!("{stem}{redraw}_x{}.{ext}", s.scale))
+    let tag = match step {
+        Step::Redraw => s.redraw.tag(),
+        Step::Adjust => "_adjusted".into(),
+        Step::Upscale if is_gif(input) => format!("_x{}", s.scale),
+        Step::Upscale => format!("{}_x{}", s.redraw.suffix(), s.scale),
+    };
+    dir.join(format!("{stem}{tag}.{ext}"))
 }
 
 /// Removes work folders left behind by rimgup processes that are no longer running.
@@ -251,6 +272,7 @@ impl Drop for WorkDir {
 }
 
 /// One file to process.
+#[derive(Clone)]
 pub struct WorkItem {
     pub id: usize,
     pub path: PathBuf,
@@ -261,6 +283,21 @@ pub struct WorkItem {
     pub output: Option<PathBuf>,
     /// An already approved redraw of this image, used instead of running the model again.
     pub redrawn: Option<Arc<RgbaImage>>,
+    /// The working image to use in place of the file, when steps were already applied to it.
+    pub source: Option<Arc<RgbaImage>>,
+    pub step: Step,
+    /// Redraw as part of [`Step::Upscale`].
+    pub redraw: bool,
+    /// Hand the result back as [`Event::Applied`] instead of writing a file.
+    pub apply: bool,
+}
+
+/// Loads the working image, or the file when nothing was applied to it.
+fn load(path: &Path, source: &Option<Arc<RgbaImage>>) -> Result<RgbaImage> {
+    match source {
+        Some(img) => Ok((**img).clone()),
+        None => Ok(open_image(path).context("reading image")?.into_rgba8()),
+    }
 }
 
 struct Task {
@@ -269,42 +306,72 @@ struct Task {
     out: PathBuf,
     edits: Arc<Edits>,
     redrawn: Option<Arc<RgbaImage>>,
+    source: Option<Arc<RgbaImage>>,
 }
 
 /// Processes `items` and reports through `emit`. Blocks until done.
 pub fn run(engine: &Engine, items: Vec<WorkItem>, settings: &Settings, cancel: &AtomicBool, emit: &(dyn Fn(Event) + Sync)) {
     let mut stills = Vec::new();
+    let mut to_redraw = Vec::new();
     let mut gifs = Vec::new();
-    for WorkItem { id, path, edits, overwrite, output, redrawn } in items {
-        let out = output.unwrap_or_else(|| output_path(&path, settings));
+    let mut singles = Vec::new();
+    for item in items {
+        let out = item.output.clone().unwrap_or_else(|| output_path(&item.path, settings, item.step));
+        if item.apply {
+            singles.push((item, out));
+            continue;
+        }
+        let WorkItem { id, path, edits, overwrite, redrawn, source, step, redraw, .. } = item.clone();
         if settings.skip_existing && !overwrite && out.exists() {
             emit(Event::Skipped { id, output: out });
         } else if is_gif(&path) {
-            gifs.push(Task { id, path, out, edits, redrawn: None });
+            gifs.push((Task { id, path, out, edits, redrawn: None, source: None }, step));
+        } else if step != Step::Upscale {
+            singles.push((item, out));
+        } else if redraw {
+            to_redraw.push(Task { id, path, out, edits, redrawn, source });
         } else {
-            stills.push(Task { id, path, out, edits, redrawn });
+            stills.push(Task { id, path, out, edits, redrawn, source });
         }
     }
 
-    // Redraws take a while, so finish those images in small groups.
-    let chunk_size = if settings.redraw.enabled { 4 } else { CHUNK };
-    for chunk in stills.chunks(chunk_size) {
+    for (item, out) in &singles {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if let Err(e) = run_stills(engine, chunk, settings, cancel, emit) {
+        let start = Instant::now();
+        let id = item.id;
+        emit(Event::Progress(id, 0.0));
+        let res = render(engine, item, settings, cancel, |p| emit(Event::Progress(id, p * 0.95))).and_then(|img| {
+            let size = img.dimensions();
+            if item.apply {
+                return Ok(Event::Applied(Arc::new(img)));
+            }
+            save_still(&DynamicImage::ImageRgba8(img), out, settings)?;
+            Ok(Event::Done { id, output: out.clone(), size, secs: start.elapsed().as_secs_f32() })
+        });
+        emit(res.unwrap_or_else(|e| Event::Failed(id, format!("{e:#}"))));
+    }
+
+    // Redraws take a while, so finish those images in small groups.
+    let chunks = to_redraw.chunks(4).map(|c| (c, true)).chain(stills.chunks(CHUNK).map(|c| (c, false)));
+    for (chunk, redrawing) in chunks {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Err(e) = run_stills(engine, chunk, redrawing, settings, cancel, emit) {
             for t in chunk {
                 emit(Event::Failed(t.id, format!("{e:#}")));
             }
         }
     }
 
-    for t in &gifs {
+    for (t, step) in &gifs {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         let start = Instant::now();
-        match run_gif(engine, t, settings, cancel, emit) {
+        match run_gif(engine, t, *step, settings, cancel, emit) {
             Ok(size) => emit(Event::Done { id: t.id, output: t.out.clone(), size, secs: start.elapsed().as_secs_f32() }),
             Err(e) => emit(Event::Failed(t.id, format!("{e:#}"))),
         }
@@ -316,6 +383,7 @@ pub fn run(engine: &Engine, items: Vec<WorkItem>, settings: &Settings, cancel: &
 fn run_stills(
     engine: &Engine,
     chunk: &[Task],
+    redrawing: bool,
     settings: &Settings,
     cancel: &AtomicBool,
     emit: &(dyn Fn(Event) + Sync),
@@ -326,25 +394,25 @@ fn run_stills(
     // Stage inputs under index names. The engine reads jpg/png/webp itself (named by their real
     // format, not their extension); anything else, or anything with pre-upscale edits, is
     // converted to PNG first.
-    let redrawing = settings.redraw.enabled;
     let staged: Vec<Option<(u32, u32)>> = if redrawing {
         stage_redrawn(engine, chunk, settings, &work, cancel, emit)?
     } else {
         chunk
         .par_iter()
         .enumerate()
-        .map(|(k, Task { id, path, edits, .. })| {
+        .map(|(k, task)| {
+            let Task { id, path, edits, .. } = task;
             let res = (|| -> Result<(u32, u32)> {
-                let (format, dims) = probe(path).context("reading image")?;
-                if !edits.pre.is_identity() {
-                    return stage_png(path, edits, &work.input(), k);
+                if task.source.is_some() || !edits.pre.is_identity() {
+                    return stage_png(task, &work.input(), k);
                 }
+                let (format, dims) = probe(path).context("reading image")?;
                 match format {
                     Some(ImageFormat::Jpeg) => link_or_copy(path, &work.input().join(format!("{k:05}.jpg")))?,
                     Some(ImageFormat::Png) => link_or_copy(path, &work.input().join(format!("{k:05}.png")))?,
                     Some(ImageFormat::WebP) => link_or_copy(path, &work.input().join(format!("{k:05}.webp")))?,
                     _ => {
-                        stage_png(path, edits, &work.input(), k)?;
+                        stage_png(task, &work.input(), k)?;
                     }
                 }
                 Ok(dims)
@@ -389,7 +457,7 @@ fn run_stills(
         .collect();
     if !missing.is_empty() && !redrawing {
         let retry = WorkDir::new()?;
-        let ok: Vec<usize> = missing.par_iter().copied().filter(|&k| stage_png(&chunk[k].path, &chunk[k].edits, &retry.input(), k).is_ok()).collect();
+        let ok: Vec<usize> = missing.par_iter().copied().filter(|&k| stage_png(&chunk[k], &retry.input(), k).is_ok()).collect();
         if !ok.is_empty() {
             log = engine.run_dir(&retry.input(), &retry.output(), &opts, cancel, |_| {})?;
             for k in ok {
@@ -449,7 +517,7 @@ fn stage_redrawn(
         }
         emit(Event::Progress(t.id, 0.0));
         let res = (|| -> Result<(u32, u32)> {
-            let img = t.edits.pre.apply(open_image(&t.path).context("reading image")?.into_rgba8(), 1.0);
+            let img = t.edits.pre.apply(load(&t.path, &t.source)?, 1.0);
             let out = work.input().join(format!("{k:05}.png"));
             match &t.redrawn {
                 Some(r) => r.save(out)?,
@@ -471,11 +539,48 @@ fn stage_redrawn(
     Ok(staged)
 }
 
-/// Redraws one file with its pre-upscale edits, exactly as a full run would.
+/// Runs one step on a still and returns the result.
+fn render(engine: &Engine, item: &WorkItem, settings: &Settings, cancel: &AtomicBool, progress: impl Fn(f32)) -> Result<RgbaImage> {
+    let edits = &item.edits;
+    let redraw = |img: RgbaImage, progress: &dyn Fn(f32)| match &item.redrawn {
+        Some(r) => Ok((**r).clone()),
+        None => redraw_image(engine, &img, &settings.redraw, settings.gpu, cancel, progress),
+    };
+    let img = edits.pre.apply(load(&item.path, &item.source)?, 1.0);
+    match item.step {
+        Step::Adjust => Ok(edits.post.apply(img, 1.0)),
+        Step::Redraw => redraw(img, &progress),
+        Step::Upscale => {
+            let (w, h) = (img.width() * settings.scale, img.height() * settings.scale);
+            let pixels = w as u64 * h as u64;
+            if item.apply && pixels > MAX_APPLY {
+                bail!("{w}×{h} is too large to keep working on ({} MP); use Export instead", pixels / 1_000_000);
+            }
+            let img = if item.redraw { redraw(img, &|p| progress(p * REDRAW_SHARE))? } else { img };
+            let up = upscale_to(engine, &img, (w, h), settings.model, settings, None, cancel)?;
+            Ok(edits.post.apply(up, 1.0))
+        }
+    }
+}
+
+/// Redraws one file (or its working image) with its pre-upscale edits, exactly as a full run would.
+#[allow(clippy::too_many_arguments)]
 pub fn redraw_file(
     engine: &Engine,
     path: &Path,
+    source: &Option<Arc<RgbaImage>>,
     pre: &Stage,
+    opts: &redraw::Options,
+    gpu: Option<u32>,
+    cancel: &AtomicBool,
+    progress: impl Fn(f32),
+) -> Result<RgbaImage> {
+    redraw_image(engine, &pre.apply(load(path, source)?, 1.0), opts, gpu, cancel, progress)
+}
+
+fn redraw_image(
+    engine: &Engine,
+    img: &RgbaImage,
     opts: &redraw::Options,
     gpu: Option<u32>,
     cancel: &AtomicBool,
@@ -483,9 +588,8 @@ pub fn redraw_file(
 ) -> Result<RgbaImage> {
     let flux = Flux::locate().context("the redraw model is not installed")?;
     let device = flux.device_for(engine, gpu)?;
-    let img = pre.apply(open_image(path)?.into_rgba8(), 1.0);
     let work = WorkDir::new()?;
-    flux.redraw(&img, opts, device.as_deref(), &work.0, cancel, progress)
+    flux.redraw(img, opts, device.as_deref(), &work.0, cancel, progress)
 }
 
 /// Resamples to the requested size when the model's native scale differs.
@@ -499,8 +603,8 @@ fn fit(img: DynamicImage, w: u32, h: u32) -> DynamicImage {
 
 /// Decodes any supported image, applies the pre-upscale edits and writes it as an 8-bit RGBA PNG
 /// the engine can read. Returns the staged size.
-fn stage_png(src: &Path, edits: &Edits, dir: &Path, k: usize) -> Result<(u32, u32)> {
-    let img = edits.pre.apply(open_image(src)?.into_rgba8(), 1.0);
+fn stage_png(task: &Task, dir: &Path, k: usize) -> Result<(u32, u32)> {
+    let img = task.edits.pre.apply(load(&task.path, &task.source)?, 1.0);
     img.save(dir.join(format!("{k:05}.png")))?;
     Ok(img.dimensions())
 }
@@ -510,6 +614,19 @@ fn stage_png(src: &Path, edits: &Edits, dir: &Path, k: usize) -> Result<(u32, u3
 pub fn upscale_image(
     engine: &Engine,
     img: &RgbaImage,
+    model: Model,
+    settings: &Settings,
+    smoothing: Option<f32>,
+    cancel: &AtomicBool,
+) -> Result<RgbaImage> {
+    let size = (img.width() * settings.scale, img.height() * settings.scale);
+    upscale_to(engine, img, size, model, settings, smoothing, cancel)
+}
+
+fn upscale_to(
+    engine: &Engine,
+    img: &RgbaImage,
+    size: (u32, u32),
     model: Model,
     settings: &Settings,
     smoothing: Option<f32>,
@@ -525,7 +642,7 @@ pub fn upscale_image(
     if !up.exists() {
         bail!("the upscaler failed: {}", crate::engine::error_lines(&log));
     }
-    Ok(fit(image::open(up)?, img.width() * settings.scale, img.height() * settings.scale).into_rgba8())
+    Ok(fit(image::open(up)?, size.0, size.1).into_rgba8())
 }
 
 fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
@@ -572,9 +689,16 @@ fn save_still(img: &DynamicImage, out: &Path, s: &Settings) -> Result<()> {
     })
 }
 
-fn run_gif(engine: &Engine, task: &Task, settings: &Settings, cancel: &AtomicBool, emit: &(dyn Fn(Event) + Sync)) -> Result<(u32, u32)> {
+/// Upscales a GIF, or only edits its frames for [`Step::Adjust`].
+fn run_gif(engine: &Engine, task: &Task, step: Step, settings: &Settings, cancel: &AtomicBool, emit: &(dyn Fn(Event) + Sync)) -> Result<(u32, u32)> {
     let Task { id, path, out, edits, .. } = task;
     let id = *id;
+    let upscale = match step {
+        Step::Upscale => true,
+        Step::Adjust => false,
+        Step::Redraw => bail!("GIFs can't be redrawn"),
+    };
+    let scale = if upscale { settings.scale } else { 1 };
     emit(Event::Progress(id, 0.0));
     let decoder = GifDecoder::new(BufReader::new(File::open(path)?)).context("opening GIF")?;
     let raw = decoder.into_frames().collect_frames().context("decoding GIF")?;
@@ -595,7 +719,7 @@ fn run_gif(engine: &Engine, task: &Task, settings: &Settings, cancel: &AtomicBoo
         }
     }
     let (w, h) = frames[0].0.dimensions();
-    let (tw, th) = (w * settings.scale, h * settings.scale);
+    let (tw, th) = (w * scale, h * scale);
     let webp = ext_of(out) == "webp";
     if !webp && (tw > u16::MAX as u32 || th > u16::MAX as u32) {
         bail!("output would exceed the GIF size limit of 65535px");
@@ -604,7 +728,8 @@ fn run_gif(engine: &Engine, task: &Task, settings: &Settings, cancel: &AtomicBoo
 
     let work = WorkDir::new()?;
     let sigma = settings.gif_smoothing.sigma();
-    frames.par_iter().enumerate().try_for_each(|(k, (f, _))| {
+    if upscale {
+        frames.par_iter().enumerate().try_for_each(|(k, (f, _))| {
         let path = work.input().join(format!("{k:05}.png"));
         match sigma {
             Some(s) => image::imageops::blur(f, s).save(path),
@@ -616,14 +741,19 @@ fn run_gif(engine: &Engine, task: &Task, settings: &Settings, cancel: &AtomicBoo
     engine.run_dir(&work.input(), &work.output(), &settings.run_options(settings.gif_model), cancel, |done| {
         emit(Event::Progress(id, done as f32 / n as f32 * 0.7));
     })?;
+    }
 
     let upscaled: Vec<AnimFrame> = frames
         .par_iter()
         .enumerate()
-        .map(|(k, (_, delay))| -> Result<AnimFrame> {
-            let up = image::open(work.output().join(format!("{k:05}.png")))
-                .with_context(|| format!("frame {k} was not upscaled"))?;
-            let mut rgba = fit(up, tw, th).into_rgba8();
+        .map(|(k, (frame, delay))| -> Result<AnimFrame> {
+            let mut rgba = if upscale {
+                let up = image::open(work.output().join(format!("{k:05}.png")))
+                    .with_context(|| format!("frame {k} was not upscaled"))?;
+                fit(up, tw, th).into_rgba8()
+            } else {
+                frame.clone()
+            };
             if !edits.post.is_identity() {
                 rgba = edits.post.apply(rgba, 1.0);
             }
@@ -651,4 +781,66 @@ fn run_gif(engine: &Engine, task: &Task, settings: &Settings, cancel: &AtomicBoo
         }
     })?;
     Ok((tw, th))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn adjust(item: WorkItem) -> Vec<Event> {
+        // Adjusting must never start the engine, so a missing one is fine.
+        let engine = Engine { bin: "/nonexistent".into(), models: "/nonexistent".into() };
+        let events = Mutex::new(Vec::new());
+        run(&engine, vec![item], &Settings::default(), &AtomicBool::new(false), &|e| events.lock().unwrap().push(e));
+        events.into_inner().unwrap()
+    }
+
+    fn item(path: PathBuf, output: PathBuf) -> WorkItem {
+        let mut edits = Edits::default();
+        edits.post.exposure = 1.0;
+        WorkItem {
+            id: 0,
+            path,
+            edits: Arc::new(edits),
+            overwrite: true,
+            output: Some(output),
+            redrawn: None,
+            source: None,
+            step: Step::Adjust,
+            redraw: false,
+            apply: false,
+        }
+    }
+
+    #[test]
+    fn adjusting_keeps_the_size() {
+        let work = WorkDir::new().unwrap();
+        let (src, out) = (work.0.join("a.png"), work.0.join("b.png"));
+        let gray = RgbaImage::from_pixel(20, 10, image::Rgba([80, 80, 80, 255]));
+        gray.save(&src).unwrap();
+        adjust(item(src.clone(), out.clone()));
+        let saved = image::open(&out).unwrap().into_rgba8();
+        assert_eq!(saved.dimensions(), (20, 10));
+        assert!(saved.get_pixel(5, 5).0[0] > 80);
+
+        // Applying returns the image, and works on the working image rather than the file.
+        let source = Some(Arc::new(RgbaImage::from_pixel(7, 9, image::Rgba([80, 80, 80, 255]))));
+        let events = adjust(WorkItem { source, apply: true, ..item(src, out) });
+        assert!(events.iter().any(|e| matches!(e, Event::Applied(i) if i.dimensions() == (7, 9))), "{events:?}");
+    }
+
+    #[test]
+    fn adjusting_a_gif_keeps_its_frames() {
+        let work = WorkDir::new().unwrap();
+        let (src, out) = (work.0.join("a.gif"), work.0.join("b.gif"));
+        let frames: Vec<AnimFrame> = [40u8, 120]
+            .map(|v| AnimFrame { image: RgbaImage::from_pixel(16, 12, image::Rgba([v, v, v, 255])), delay_ms: 100 })
+            .into();
+        animenc::encode_gif(File::create(&src).unwrap(), &frames, &|_| {}).unwrap();
+        let events = adjust(item(src, out.clone()));
+        assert!(events.iter().any(|e| matches!(e, Event::Done { size: (16, 12), .. })), "{events:?}");
+        let saved = GifDecoder::new(BufReader::new(File::open(out).unwrap())).unwrap().into_frames().collect_frames().unwrap();
+        assert_eq!(saved.len(), 2);
+    }
 }

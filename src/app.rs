@@ -16,7 +16,7 @@ use image::{AnimationDecoder, RgbaImage};
 
 use crate::adjust::{self, Channel, Edits, Stage};
 use crate::engine::{Engine, Model};
-use crate::pipeline::{self, AnimFormat, Event, IMAGE_EXTS, OutFormat, Settings, Smoothing, WorkItem};
+use crate::pipeline::{self, AnimFormat, Event, IMAGE_EXTS, OutFormat, Settings, Smoothing, Step, WorkItem};
 use crate::redraw::{self, Flux, Mode};
 use crate::theme;
 
@@ -61,7 +61,7 @@ enum Msg {
     Thumb { id: usize, image: ColorImage, dims: (u32, u32) },
     ThumbFailed,
     Preview { id: usize, after: bool, frames: Result<Vec<(ColorImage, f64)>, String> },
-    LiveSource { id: usize, src: Result<LiveSource, String> },
+    LiveSource { id: usize, revision: u64, src: Result<LiveSource, String> },
     Rendered { id: usize, generation: u64, before: ColorImage, after: ColorImage },
     AiPreview { key: AiKey, result: Result<Arc<RgbaImage>, String> },
     FluxProgress(f32),
@@ -131,9 +131,39 @@ struct Item {
     edits: Option<Arc<Edits>>,
     /// Re-process even if the output exists, because the edits changed after it was written.
     overwrite: bool,
+    /// The working image once steps were applied; `None` uses the file. In memory only.
+    source: Option<Arc<RgbaImage>>,
+    /// Counts changes to the working image.
+    revision: u64,
+    /// The working image already includes a redraw, so upscaling doesn't redraw it again.
+    redraw_applied: bool,
+    undo: Vec<Snapshot>,
+}
+
+const MAX_UNDO: usize = 5;
+
+/// State of an item before a step was applied.
+struct Snapshot {
+    source: Option<Arc<RgbaImage>>,
+    edits: Option<Arc<Edits>>,
+    redraw_applied: bool,
+}
+
+/// An export or apply of one item, which leaves its place in the queue alone.
+struct Single {
+    step: Step,
+    /// The item's status to return to.
+    status: Status,
+    result: Option<Result<Outcome, String>>,
+}
+
+enum Outcome {
+    Saved(PathBuf),
+    Image(Arc<RgbaImage>),
 }
 
 struct Job {
+    single: Option<Single>,
     cancel: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     ids: Vec<usize>,
@@ -225,6 +255,7 @@ struct LiveSource {
 #[derive(Clone, PartialEq)]
 struct RedrawKey {
     id: usize,
+    revision: u64,
     pre: Stage,
     opts: redraw::Options,
     gpu: Option<u32>,
@@ -241,6 +272,7 @@ struct RedrawJob {
 #[derive(Clone, PartialEq)]
 struct AiKey {
     id: usize,
+    revision: u64,
     pre: Stage,
     model: Model,
     scale: u32,
@@ -448,8 +480,8 @@ impl App {
                     }
                 }
                 Msg::ThumbFailed => {}
-                Msg::LiveSource { id, src } => {
-                    if self.live.target == Some(id) {
+                Msg::LiveSource { id, revision, src } => {
+                    if self.live.target == Some(id) && self.item(id).is_some_and(|i| i.revision == revision) {
                         self.live.source = Some(src);
                     }
                 }
@@ -511,13 +543,28 @@ impl App {
     }
 
     fn handle_event(&mut self, ev: Event) {
+        let single = self.job.as_mut().and_then(|j| j.single.as_mut());
+        match (single, ev) {
+            (Some(s), Event::Done { output, .. }) => s.result = Some(Ok(Outcome::Saved(output))),
+            (Some(s), Event::Applied(image)) => s.result = Some(Ok(Outcome::Image(image))),
+            (Some(s), Event::Failed(_, e)) => s.result = Some(Err(e)),
+            (_, ev) => self.handle_queue_event(ev),
+        }
+    }
+
+    fn handle_queue_event(&mut self, ev: Event) {
         match ev {
+            Event::Applied(..) => {}
             Event::Progress(id, f) => self.set_status(id, Status::Running(f)),
             Event::Done { id, output, size, secs } => self.set_status(id, Status::Done { output, size, secs }),
             Event::Skipped { id, output } => self.set_status(id, Status::Skipped(output)),
             Event::Failed(id, e) => self.set_status(id, Status::Failed(e)),
             Event::Finished { cancelled } => {
-                if let Some(job) = self.job.take() {
+                if let Some(mut job) = self.job.take() {
+                    if let Some(single) = job.single.take() {
+                        self.finish_single(job.ids[0], single, cancelled);
+                        return;
+                    }
                     let failed = self.count(&job.ids, |s| matches!(s, Status::Failed(_)));
                     let done = self.count(&job.ids, |s| matches!(s, Status::Done { .. }));
                     let secs = job.started.elapsed().as_secs_f32();
@@ -591,6 +638,10 @@ impl App {
                 thumb_requested: false,
                 edits: None,
                 overwrite: false,
+                source: None,
+                revision: 0,
+                redraw_applied: false,
+                undo: Vec::new(),
             });
             added += 1;
         }
@@ -620,29 +671,46 @@ impl App {
         }
     }
 
-    fn start(&mut self) {
-        let shared = Arc::new(self.edits.clone());
-        let mut work = Vec::new();
-        for item in &self.items {
-            if matches!(item.status, Status::Pending | Status::Failed(_)) {
-                work.push(WorkItem {
-                    id: item.id,
-                    path: item.path.clone(),
-                    edits: item.edits.clone().unwrap_or_else(|| shared.clone()),
-                    overwrite: item.overwrite,
-                    output: None,
-                    redrawn: self.redrawn_for(item.id),
-                });
-            }
+    /// Describes running `step` on item `id` with its current edits and working image.
+    fn work_item(&self, item: &Item, step: Step) -> WorkItem {
+        let redraw = step == Step::Upscale && self.redraws_on_upscale(item);
+        WorkItem {
+            id: item.id,
+            path: item.path.clone(),
+            edits: Arc::new(self.edits_for(Some(item.id)).clone()),
+            overwrite: item.overwrite,
+            output: None,
+            redrawn: if redraw || step == Step::Redraw { self.redrawn_for(item.id) } else { None },
+            source: item.source.clone(),
+            step,
+            redraw,
+            apply: false,
         }
-        self.run_job(work);
     }
 
-    /// Asks where to save item `id` (defaulting to its usual output next to the original) and
-    /// processes it there with its current edits.
-    fn export(&mut self, id: usize) {
+    fn start(&mut self) {
+        let work = self
+            .items
+            .iter()
+            .filter(|i| matches!(i.status, Status::Pending | Status::Failed(_)))
+            .map(|i| self.work_item(i, Step::Upscale))
+            .collect();
+        self.run_job(work, None);
+    }
+
+    /// Runs `step` on item `id` and makes the result its new working image.
+    fn apply(&mut self, id: usize, step: Step) {
         let Some(item) = self.item(id) else { return };
-        let default = pipeline::output_path(&item.path, &Settings { out_dir: None, ..self.settings.clone() });
+        let work = WorkItem { apply: true, ..self.work_item(item, step) };
+        let single = Single { step, status: item.status.clone(), result: None };
+        self.run_job(vec![work], Some(single));
+    }
+
+    /// Asks where to save item `id` (defaulting to next to the original) and runs only `step` on
+    /// it. The item keeps its place in the queue.
+    fn export(&mut self, id: usize, step: Step) {
+        let Some(item) = self.item(id) else { return };
+        let default = pipeline::output_path(&item.path, &Settings { out_dir: None, ..self.settings.clone() }, step);
         let mut dialog = rfd::FileDialog::new().set_title("Export").set_file_name(default.file_name().unwrap_or_default().to_string_lossy());
         if let Some(dir) = item.path.parent() {
             dialog = dialog.set_directory(dir);
@@ -658,18 +726,85 @@ impl App {
         if !allowed.contains(&ext.as_str()) {
             out.as_mut_os_string().push(format!(".{}", default.extension().unwrap_or_default().to_string_lossy()));
         }
-        let work = WorkItem {
-            id,
-            path: item.path.clone(),
-            edits: item.edits.clone().unwrap_or_else(|| Arc::new(self.edits.clone())),
-            overwrite: true,
-            output: Some(out),
-            redrawn: self.redrawn_for(id),
-        };
-        self.run_job(vec![work]);
+        let work = WorkItem { overwrite: true, output: Some(out), ..self.work_item(item, step) };
+        let single = Single { step, status: item.status.clone(), result: None };
+        self.run_job(vec![work], Some(single));
     }
 
-    fn run_job(&mut self, work: Vec<WorkItem>) {
+    /// Ends an export or apply: puts the item's queue status back and reports the outcome.
+    fn finish_single(&mut self, id: usize, single: Single, cancelled: bool) {
+        if let Some(item) = self.item_mut(id) {
+            item.status = single.status;
+        }
+        self.notice = Some(match single.result {
+            Some(Ok(Outcome::Saved(path))) => (format!("Saved {}", path.display()), theme::GOOD),
+            Some(Ok(Outcome::Image(image))) => {
+                self.set_source(id, single.step, image);
+                ("Applied. The next step builds on this image.".into(), theme::GOOD)
+            }
+            _ if cancelled => ("Cancelled.".into(), theme::WARN),
+            Some(Err(e)) => (e, theme::BAD),
+            None => ("Nothing was produced.".into(), theme::WARN),
+        });
+    }
+
+    /// Makes `image` the working image of item `id` and clears the settings baked into it.
+    fn set_source(&mut self, id: usize, step: Step, image: Arc<RgbaImage>) {
+        let mut edits = self.edits_for(Some(id)).clone();
+        match step {
+            Step::Redraw => edits.pre = Stage::default(),
+            Step::Upscale | Step::Adjust => edits = Edits::default(),
+        }
+        let own = (edits != self.edits).then(|| Arc::new(edits));
+        let Some(idx) = self.items.iter().position(|i| i.id == id) else { return };
+        let redrawn = step == Step::Redraw || step == Step::Upscale && self.redraws_on_upscale(&self.items[idx]);
+        let item = &mut self.items[idx];
+        item.undo.push(Snapshot { source: item.source.take(), edits: item.edits.take(), redraw_applied: item.redraw_applied });
+        if item.undo.len() > MAX_UNDO {
+            item.undo.remove(0);
+        }
+        item.source = Some(image);
+        item.edits = own;
+        item.redraw_applied |= redrawn;
+        self.source_changed(id);
+    }
+
+    fn undo(&mut self, id: usize) {
+        let Some(item) = self.item_mut(id) else { return };
+        let Some(s) = item.undo.pop() else { return };
+        (item.source, item.edits, item.redraw_applied) = (s.source, s.edits, s.redraw_applied);
+        self.source_changed(id);
+    }
+
+    /// Drops every applied step; the file itself was never changed.
+    fn revert(&mut self, id: usize) {
+        let Some(item) = self.item_mut(id) else { return };
+        item.source = None;
+        item.redraw_applied = false;
+        item.undo.clear();
+        self.source_changed(id);
+    }
+
+    /// Refreshes everything derived from the working image of item `id`.
+    fn source_changed(&mut self, id: usize) {
+        if let Some(item) = self.item_mut(id) {
+            item.revision += 1;
+            item.thumb_requested = false;
+            item.status = Status::Pending;
+            item.overwrite = true;
+        }
+        self.notice = None;
+        self.redraws.remove(&id);
+        if self.preview.id == Some(id) {
+            self.preview.after = None;
+            self.preview.after_requested = false;
+        }
+        self.live.stop_ai();
+        self.live.target = None;
+        self.live_mode = true;
+    }
+
+    fn run_job(&mut self, work: Vec<WorkItem>, single: Option<Single>) {
         let EngineState::Ready(engine) = &self.engine else { return };
         if work.is_empty() || self.job.is_some() || self.redraw_job.is_some() {
             return;
@@ -687,19 +822,23 @@ impl App {
         let worker = std::thread::spawn(move || {
             pipeline::run(&engine, work, &settings, &flag, &|ev| tx.send(Msg::Pipeline(ev)));
         });
-        self.job = Some(Job { cancel, worker: Some(worker), ids, started: Instant::now() });
+        self.job = Some(Job { single, cancel, worker: Some(worker), ids, started: Instant::now() });
     }
 
-    /// The redraw item `id` would get with the current options, or `None` when it gets none.
+    /// Whether upscaling `item` redraws it first.
+    fn redraws_on_upscale(&self, item: &Item) -> bool {
+        self.settings.redraw.enabled && !item.is_gif && !item.redraw_applied
+    }
+
+    /// The redraw item `id` would get with the current options. GIFs get none.
     fn redraw_key(&self, id: usize) -> Option<RedrawKey> {
-        let opts = &self.settings.redraw;
         let item = self.item(id)?;
-        (opts.enabled && !item.is_gif).then(|| {
-            let mut opts = opts.clone();
+        (!item.is_gif).then(|| {
+            let mut opts = redraw::Options { enabled: true, ..self.settings.redraw.clone() };
             if opts.mode == Mode::Restore {
                 opts.prompt.clear();
             }
-            RedrawKey { id, pre: self.edits_for(Some(id)).pre.clone(), opts, gpu: self.settings.gpu }
+            RedrawKey { id, revision: item.revision, pre: self.edits_for(Some(id)).pre.clone(), opts, gpu: self.settings.gpu }
         })
     }
 
@@ -711,10 +850,14 @@ impl App {
 
     /// Stores new redraw options and marks finished stills for processing again.
     fn set_redraw(&mut self, opts: redraw::Options) {
+        let affects_queue = opts.enabled || self.settings.redraw.enabled;
         self.settings.redraw = opts;
+        if !affects_queue {
+            return;
+        }
         let mut reset = Vec::new();
         for item in &mut self.items {
-            if !item.is_gif && item.status.output().is_some() {
+            if !item.is_gif && !item.redraw_applied && item.status.output().is_some() {
                 item.status = Status::Pending;
                 reset.push(item.id);
             }
@@ -730,13 +873,13 @@ impl App {
         if self.redraw_job.is_some() || self.job.is_some() {
             return;
         }
-        let (Some(key), Some(path)) = (self.redraw_key(id), self.item(id).map(|i| i.path.clone())) else { return };
+        let (Some(key), Some((path, source))) = (self.redraw_key(id), self.item(id).map(|i| (i.path.clone(), i.source.clone()))) else { return };
         self.live.stop_ai();
         let cancel = Arc::new(AtomicBool::new(false));
         let (engine, tx, flag, job_key) = (engine.clone(), self.tx.clone(), cancel.clone(), key.clone());
         let worker = std::thread::spawn(move || {
             let progress = |p| tx.send(Msg::RedrawProgress(p));
-            let result = pipeline::redraw_file(&engine, &path, &key.pre, &key.opts, key.gpu, &flag, progress)
+            let result = pipeline::redraw_file(&engine, &path, &source, &key.pre, &key.opts, key.gpu, &flag, progress)
                 .map(Arc::new)
                 .map_err(|e| format!("{e:#}"));
             tx.send(Msg::Redrawn { key, result });
@@ -805,8 +948,12 @@ impl App {
             return;
         }
         item.thumb_requested = true;
-        let (id, path, tx) = (item.id, item.path.clone(), self.tx.clone());
-        rayon::spawn(move || match pipeline::open_image(&path) {
+        let (id, path, source, tx) = (item.id, item.path.clone(), item.source.clone(), self.tx.clone());
+        let open = move || match source {
+            Some(img) => Ok(image::DynamicImage::ImageRgba8((*img).clone())),
+            None => pipeline::open_image(&path),
+        };
+        rayon::spawn(move || match open() {
             Ok(img) => {
                 let dims = (img.width(), img.height());
                 let t = img.thumbnail(THUMB, THUMB).into_rgba8();
@@ -884,7 +1031,8 @@ impl App {
             return;
         };
         if self.live.target != Some(id) {
-            let Some((path, is_gif)) = self.item(id).map(|i| (i.path.clone(), i.is_gif)) else { return };
+            let Some(item) = self.item(id) else { return };
+            let (path, is_gif, applied, revision) = (item.path.clone(), item.is_gif, item.source.clone(), item.revision);
             self.live.stop_ai();
             self.live.target = Some(id);
             self.live.source = None;
@@ -892,19 +1040,28 @@ impl App {
             self.live.before = None;
             self.live.after = None;
             self.live.sent = None;
-            spawn_live_source(id, path, is_gif, &self.tx);
+            spawn_live_source(id, revision, path, applied, is_gif, &self.tx);
             return;
         }
         let Some(src) = self.live.source() else { return };
         let (image, full, is_gif) = (src.image.clone(), src.full, src.is_gif);
-        let edits = self.edits_for(Some(id)).clone();
-        let redrawn = self.redrawn_for(id);
+        let mut edits = self.edits_for(Some(id)).clone();
+        // Without the AI preview, each tab shows what its own export gives.
+        let redraw_tab = self.tab == Tab::Redraw;
+        if redraw_tab && !self.live.with_ai {
+            edits.post = Stage::default();
+        }
+        let item = self.item(id);
+        let revision = item.map_or(0, |i| i.revision);
+        let show_redraw = redraw_tab || self.live.with_ai && item.is_some_and(|i| self.redraws_on_upscale(i));
+        let redrawn = if show_redraw { self.redrawn_for(id) } else { None };
         let redraw_key = redrawn.is_some().then(|| self.redraw_key(id)).flatten();
 
         // AI preview: rerun (debounced) whenever its inputs change.
         let model = if is_gif { self.settings.gif_model } else { self.settings.model };
         let wanted = (self.live.with_ai && self.has_model(model) && self.redraw_job.is_none()).then(|| AiKey {
             id,
+            revision,
             pre: edits.pre.clone(),
             model,
             scale: self.settings.scale,
@@ -934,7 +1091,8 @@ impl App {
             .as_ref()
             .and(self.live.ai.as_ref())
             .and_then(|(k, r)| r.as_ref().ok().map(|img| (k.clone(), img.clone())))
-            .filter(|(k, _)| k.id == id && k.scale == self.settings.scale && k.redraw == redraw_key);
+            
+            .filter(|(k, _)| k.id == id && k.revision == revision && k.scale == self.settings.scale && k.redraw == redraw_key);
         let key = RenderKey { id, edits: edits.clone(), scale: self.settings.scale, ai: ai.as_ref().map(|(k, _)| k.clone()), redraw: redraw_key };
         if self.live.sent.as_ref() != Some(&key) {
             self.live.sent = Some(key);
@@ -1024,6 +1182,7 @@ impl App {
             }
         });
         ui.add_space(2.0);
+        egui::Panel::bottom("tab_actions").resizable(false).frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 6))).show(ui, |ui| self.tab_actions(ui));
         match self.tab {
             Tab::Upscale => self.upscale_settings(ui),
             Tab::Redraw => self.redraw_panel(ui),
@@ -1031,10 +1190,66 @@ impl App {
         }
     }
 
+    /// Apply and export buttons for the current tab's own work, pinned below its settings.
+    fn tab_actions(&mut self, ui: &mut egui::Ui) {
+        let Some(item) = self.selected.and_then(|id| self.item(id)) else {
+            hint(ui, "Select an image to apply or export.");
+            return;
+        };
+        let (id, is_gif, applied, steps) = (item.id, item.is_gif, item.source.is_some(), item.undo.len());
+        let adjusted = !self.edits_for(Some(id)).is_identity();
+        let idle = self.job.is_none() && self.redraw_job.is_none() && matches!(self.engine, EngineState::Ready(_));
+        let (step, name, about, can_apply, can_export) = match self.tab {
+            Tab::Upscale => {
+                let ok = self.has_model(if is_gif { self.settings.gif_model } else { self.settings.model })
+                    && !(self.redraws_on_upscale(item) && self.settings.redraw.missing_prompt());
+                let extras: Vec<&str> = [(self.redraws_on_upscale(item), "redraw"), (adjusted, "adjustments")].iter().filter(|e| e.0).map(|e| e.1).collect();
+                let about = if extras.is_empty() { "Upscales the current image.".to_string() } else { format!("Upscales with your {}.", extras.join(" and ")) };
+                (Step::Upscale, "upscaled", about, ok, ok)
+            }
+            Tab::Redraw => {
+                let ok = !is_gif && self.flux_ready && !self.settings.redraw.missing_prompt();
+                let pre = !self.edits_for(Some(id)).pre.is_identity();
+                let about = if pre { "Redraw with your \"Before AI\" adjustments, no upscaling." } else { "Redraw only, no upscaling." };
+                (Step::Redraw, "redraw", about.to_string(), ok, ok)
+            }
+            Tab::Adjust => (Step::Adjust, "adjusted", "Adjustments only, no upscaling.".to_string(), adjusted, adjusted || applied),
+        };
+        hint(ui, &if is_gif { format!("{about} GIFs can only be exported.") } else { about });
+        ui.horizontal(|ui| {
+            let size = vec2((ui.available_width() - 8.0) / 2.0, 34.0);
+            let apply = ui
+                .add_enabled(idle && can_apply && !is_gif, egui::Button::new(RichText::new("Apply to image").strong()).min_size(size))
+                .on_hover_text("Make the result the current image, so other tabs build on it. Your file is not changed.");
+            if apply.clicked() {
+                self.apply(id, step);
+            }
+            let export = ui
+                .add_enabled(idle && can_export, accent_button(&format!("Export {name}…"), size))
+                .on_hover_text("Save the result as a new file");
+            if export.clicked() {
+                self.export(id, step);
+            }
+        });
+        if applied || steps > 0 {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("✎ Steps applied").size(12.5).color(theme::ACCENT_TEXT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add_enabled(idle, egui::Button::new("Back to original").small()).clicked() {
+                        self.revert(id);
+                    }
+                    if ui.add_enabled(idle && steps > 0, egui::Button::new("Undo").small()).clicked() {
+                        self.undo(id);
+                    }
+                });
+            });
+        }
+    }
+
     fn redraw_panel(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             section(ui, "GENERATIVE REDRAW");
-            hint(ui, "FLUX.2 Klein repaints the image before it is upscaled. Great for small or damaged pictures, but it can change faces, text and small details.");
+            hint(ui, "FLUX.2 Klein repaints the image. Great for small or damaged pictures, but it can change faces, text and small details.");
             ui.add_space(4.0);
             if !self.flux_ready {
                 self.flux_card(ui);
@@ -1043,8 +1258,7 @@ impl App {
             let mut opts = self.settings.redraw.clone();
             let locked = self.job.is_some() || self.redraw_job.is_some();
             ui.add_enabled_ui(!locked, |ui| {
-                ui.checkbox(&mut opts.enabled, RichText::new("Redraw images before upscaling").strong());
-                ui.add_enabled_ui(opts.enabled, |ui| {
+                ui.scope(|ui| {
                     section(ui, "MODE");
                     ui.horizontal(|ui| {
                         let w = (ui.available_width() - 8.0) / 2.0;
@@ -1060,7 +1274,7 @@ impl App {
                             ui.checkbox(&mut opts.keep_colors, "Keep original colours");
                         }
                         Mode::Edit => {
-                            hint(ui, "Describe the change. Applies to every still in the queue.");
+                            hint(ui, "Describe the change.");
                             ui.add(
                                 egui::TextEdit::multiline(&mut opts.prompt)
                                     .desired_rows(4)
@@ -1077,6 +1291,8 @@ impl App {
                             opts.seed = opts.seed.wrapping_add(1);
                         }
                     });
+                    section(ui, "QUEUE");
+                    ui.checkbox(&mut opts.enabled, "Also redraw every image when upscaling");
                 });
             });
             if opts != self.settings.redraw {
@@ -1097,7 +1313,7 @@ impl App {
             let can_run = key.is_some() && self.job.is_none() && !self.settings.redraw.missing_prompt() && matches!(self.engine, EngineState::Ready(_));
             let size = vec2(ui.available_width(), 34.0);
             // A horizontal row centres the label in the full-width button.
-            if ui.horizontal(|ui| ui.add_enabled(can_run, accent_button("Redraw selected image", size))).inner.clicked()
+            if ui.horizontal(|ui| ui.add_enabled(can_run, accent_button("Preview redraw", size))).inner.clicked()
                 && let Some(key) = &key
             {
                 self.live_mode = true;
@@ -1107,13 +1323,13 @@ impl App {
             let last = key.as_ref().and_then(|k| self.redraws.get(&k.id).filter(|(c, _)| c == k));
             match last {
                 Some((_, Ok(_))) => {
-                    ui.label(RichText::new("Shown in the preview. Upscaling or exporting uses this redraw.").color(theme::GOOD).size(12.5));
+                    ui.label(RichText::new("Shown in the preview. Apply it to build on it, or export it.").color(theme::GOOD).size(12.5));
                 }
                 Some((_, Err(e))) => {
                     ui.label(RichText::new(e).color(theme::BAD).size(12.5));
                 }
-                None if self.settings.redraw.enabled && self.selected.is_some() && key.is_none() => hint(ui, "GIFs are upscaled without a redraw."),
-                None => hint(ui, "Optional: check the result here first. Images you don't preview are redrawn when you upscale."),
+                None if self.selected.is_some() && key.is_none() => hint(ui, "GIFs can't be redrawn."),
+                None => hint(ui, "Try it here first. Apply and Export reuse what you previewed."),
             }
             hint(ui, "Works at about 1 megapixel, so large, detailed photos lose real detail. Prompts and previews stay in memory only.");
         });
@@ -1146,7 +1362,12 @@ impl App {
     fn adjust_panel(&mut self, ui: &mut egui::Ui) {
         let sel = self.selected.filter(|id| self.item(*id).is_some());
         let custom = sel.and_then(|id| self.item(id)).is_some_and(|i| i.edits.is_some());
+        // An apply resets the edits it used, so they can't change while it runs.
+        let locked = self.job.as_ref().is_some_and(|j| j.single.is_some());
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if locked {
+                ui.disable();
+            }
             section(ui, "APPLY TO");
             ui.horizontal(|ui| {
                 let w = (ui.available_width() - 8.0) / 2.0;
@@ -1211,10 +1432,10 @@ impl App {
 
             if !post && tool_section(ui, "Transform", s.has_transform(), |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("⟲ Rotate").on_hover_text("Rotate left").clicked() {
+                    if ui.button("⟲ 90°").on_hover_text("Rotate left").clicked() {
                         s.rotate = (s.rotate + 3) % 4;
                     }
-                    if ui.button("⟳ Rotate").on_hover_text("Rotate right").clicked() {
+                    if ui.button("⟳ 90°").on_hover_text("Rotate right").clicked() {
                         s.rotate = (s.rotate + 1) % 4;
                     }
                     ui.toggle_value(&mut s.flip_h, "⇔ Flip");
@@ -1708,6 +1929,7 @@ impl App {
         let status = item.status.clone();
         let input = item.path.clone();
         let is_gif = item.is_gif;
+        let before_label = if item.source.is_some() { "Current" } else { "Original" };
 
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1745,9 +1967,13 @@ impl App {
             };
             let with_ai = live.sent.as_ref().is_some_and(|k| k.ai.is_some());
             let redrawn = live.sent.as_ref().is_some_and(|k| k.redraw.is_some());
-            let after_label = if redrawn { "Redrawn" } else { "Edited" };
+            let after_label = match (redrawn, self.tab) {
+                (true, _) => "Redrawn",
+                (false, Tab::Redraw) => "Not redrawn yet",
+                (false, _) => "Edited",
+            };
             let after_label = if with_ai { format!("{after_label} · AI {}×", self.settings.scale) } else { after_label.to_string() };
-            let painter = draw_compare(ui, rect, &resp, &mut self.preview.view, before, live.after.as_ref(), ("Original", &after_label), false);
+            let painter = draw_compare(ui, rect, &resp, &mut self.preview.view, before, live.after.as_ref(), (before_label, &after_label), false);
             if let Some(painter) = painter {
                 let mut status = Vec::new();
                 if self.redraw_job.as_ref().is_some_and(|j| Some(j.key.id) == live.target) {
@@ -1783,17 +2009,6 @@ impl App {
         }
 
         ui.horizontal(|ui| {
-            let model = if is_gif { self.settings.gif_model } else { self.settings.model };
-            let redraw_ok = self.redraw_job.is_none() && (is_gif || !self.settings.redraw.enabled || !self.settings.redraw.missing_prompt());
-            let can_export = redraw_ok && self.job.is_none() && matches!(self.engine, EngineState::Ready(_)) && self.has_model(model);
-            if ui
-                .add_enabled(can_export, accent_button("Export…", vec2(96.0, 30.0)))
-                .on_hover_text("Upscale this image with its edits and choose where to save it")
-                .clicked()
-                && let Some(id) = self.preview.id
-            {
-                self.export(id);
-            }
             if self.live_mode {
                 let model = if is_gif { self.settings.gif_model } else { self.settings.model };
                 let ready = matches!(self.engine, EngineState::Ready(_));
@@ -1860,7 +2075,7 @@ impl App {
                     let label = if downloading { "Downloading model…".to_string() } else { label };
                     let needs_prompt = self.settings.redraw.enabled
                         && self.settings.redraw.missing_prompt()
-                        && self.items.iter().any(|i| !i.is_gif && matches!(i.status, Status::Pending | Status::Failed(_)));
+                        && self.items.iter().any(|i| self.redraws_on_upscale(i) && matches!(i.status, Status::Pending | Status::Failed(_)));
                     let label = if needs_prompt { "Enter an edit first".to_string() } else { label };
                     let ready = ready && !needs_prompt && self.redraw_job.is_none();
                     let resp = ui.add_enabled(ready && pending > 0 && !downloading, accent_button(&label, vec2(190.0, 38.0)));
@@ -1937,7 +2152,13 @@ impl eframe::App for App {
             .default_size(360.0)
             .size_range(300.0..=720.0)
             .frame(pad(14, 8))
-            .show(ui, |ui| self.settings_panel(ui));
+            .show(ui, |ui| {
+                // Lay the contents out in exactly the panel's space. Otherwise a row that is a
+                // little too wide makes the panel grow on every frame.
+                let rect = ui.available_rect_before_wrap();
+                ui.allocate_rect(rect, Sense::hover());
+                self.settings_panel(&mut ui.new_child(egui::UiBuilder::new().max_rect(rect)));
+            });
         egui::Panel::right("preview")
             .resizable(true)
             .default_size(480.0)
@@ -2024,6 +2245,9 @@ fn row_contents(ui: &egui::Ui, rect: Rect, item: &Item) {
     let mut meta = Vec::new();
     if item.is_gif {
         meta.push("GIF".to_string());
+    }
+    if item.source.is_some() {
+        meta.push("✔ steps applied".to_string());
     }
     if item.edits.is_some() {
         meta.push("✎ own edits".to_string());
@@ -2118,7 +2342,7 @@ fn slider(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInc
         if resp.double_clicked() {
             *v = default;
         }
-        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).max(40.0);
+        ui.spacing_mut().slider_width = (ui.available_width() - 74.0).max(40.0);
         ui.add(egui::Slider::new(v, range).fixed_decimals(decimals).suffix(suffix));
     });
 }
@@ -2381,11 +2605,13 @@ fn render_live(req: &RenderRequest) -> (RgbaImage, RgbaImage) {
 }
 
 /// Decodes the selected image (first frame for GIFs) at live-edit size.
-fn spawn_live_source(id: usize, path: PathBuf, is_gif: bool, tx: &Tx) {
+fn spawn_live_source(id: usize, revision: u64, path: PathBuf, applied: Option<Arc<RgbaImage>>, is_gif: bool, tx: &Tx) {
     let tx = tx.clone();
     std::thread::spawn(move || {
         let src = (|| -> anyhow::Result<LiveSource> {
-            let img = if is_gif {
+            let img = if let Some(img) = applied {
+                (*img).clone()
+            } else if is_gif {
                 let mut frames = GifDecoder::new(std::io::BufReader::new(std::fs::File::open(&path)?))?.into_frames();
                 frames.next().ok_or_else(|| anyhow::anyhow!("GIF has no frames"))??.into_buffer()
             } else {
@@ -2397,7 +2623,7 @@ fn spawn_live_source(id: usize, path: PathBuf, is_gif: bool, tx: &Tx) {
             Ok(LiveSource { id, image: Arc::new(image), full, is_gif, histograms })
         })()
         .map_err(|e| format!("{e:#}"));
-        tx.send(Msg::LiveSource { id, src });
+        tx.send(Msg::LiveSource { id, revision, src });
     });
 }
 
