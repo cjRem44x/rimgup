@@ -17,12 +17,16 @@ use image::{AnimationDecoder, DynamicImage, ImageFormat, ImageReader, RgbaImage}
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::adjust::Edits;
+use crate::adjust::{Edits, Stage};
 use crate::animenc::{self, AnimFrame};
 use crate::engine::{Engine, Model, RunOptions};
+use crate::redraw::{self, Flux};
 
 /// Still images are sent to the engine in groups so the model is loaded once per group.
 const CHUNK: usize = 24;
+
+/// Share of the progress bar the redraw step takes.
+const REDRAW_SHARE: f32 = 0.65;
 
 pub const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "bmp", "tif", "tiff", "tga", "qoi"];
 
@@ -112,6 +116,9 @@ pub struct Settings {
     pub tile: u32,
     pub tta: bool,
     pub skip_existing: bool,
+    /// Generative redraw of stills before upscaling. Never saved to disk.
+    #[serde(skip)]
+    pub redraw: redraw::Options,
 }
 
 impl Default for Settings {
@@ -130,6 +137,7 @@ impl Default for Settings {
             tile: 0,
             tta: false,
             skip_existing: true,
+            redraw: redraw::Options::default(),
         }
     }
 }
@@ -194,7 +202,8 @@ pub fn output_path(input: &Path, s: &Settings) -> PathBuf {
         .out_dir
         .clone()
         .unwrap_or_else(|| input.parent().map(Path::to_path_buf).unwrap_or_default());
-    dir.join(format!("{stem}_x{}.{ext}", s.scale))
+    let redraw = if is_gif(input) { String::new() } else { s.redraw.suffix() };
+    dir.join(format!("{stem}{redraw}_x{}.{ext}", s.scale))
 }
 
 /// Removes work folders left behind by rimgup processes that are no longer running.
@@ -250,6 +259,8 @@ pub struct WorkItem {
     pub overwrite: bool,
     /// Write here instead of the default output path; the extension picks the format.
     pub output: Option<PathBuf>,
+    /// An already approved redraw of this image, used instead of running the model again.
+    pub redrawn: Option<Arc<RgbaImage>>,
 }
 
 struct Task {
@@ -257,24 +268,27 @@ struct Task {
     path: PathBuf,
     out: PathBuf,
     edits: Arc<Edits>,
+    redrawn: Option<Arc<RgbaImage>>,
 }
 
 /// Processes `items` and reports through `emit`. Blocks until done.
 pub fn run(engine: &Engine, items: Vec<WorkItem>, settings: &Settings, cancel: &AtomicBool, emit: &(dyn Fn(Event) + Sync)) {
     let mut stills = Vec::new();
     let mut gifs = Vec::new();
-    for WorkItem { id, path, edits, overwrite, output } in items {
+    for WorkItem { id, path, edits, overwrite, output, redrawn } in items {
         let out = output.unwrap_or_else(|| output_path(&path, settings));
         if settings.skip_existing && !overwrite && out.exists() {
             emit(Event::Skipped { id, output: out });
         } else if is_gif(&path) {
-            gifs.push(Task { id, path, out, edits });
+            gifs.push(Task { id, path, out, edits, redrawn: None });
         } else {
-            stills.push(Task { id, path, out, edits });
+            stills.push(Task { id, path, out, edits, redrawn });
         }
     }
 
-    for chunk in stills.chunks(CHUNK) {
+    // Redraws take a while, so finish those images in small groups.
+    let chunk_size = if settings.redraw.enabled { 4 } else { CHUNK };
+    for chunk in stills.chunks(chunk_size) {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
@@ -312,7 +326,11 @@ fn run_stills(
     // Stage inputs under index names. The engine reads jpg/png/webp itself (named by their real
     // format, not their extension); anything else, or anything with pre-upscale edits, is
     // converted to PNG first.
-    let staged: Vec<Option<(u32, u32)>> = chunk
+    let redrawing = settings.redraw.enabled;
+    let staged: Vec<Option<(u32, u32)>> = if redrawing {
+        stage_redrawn(engine, chunk, settings, &work, cancel, emit)?
+    } else {
+        chunk
         .par_iter()
         .enumerate()
         .map(|(k, Task { id, path, edits, .. })| {
@@ -339,21 +357,24 @@ fn run_stills(
                 }
             }
         })
-        .collect();
+        .collect()
+    };
 
+    // Redrawing is most of the work when it is on.
+    let base = if redrawing { REDRAW_SHARE } else { 0.0 };
     let count = staged.iter().flatten().count();
     if count == 0 {
         return Ok(());
     }
     for (t, dims) in chunk.iter().zip(&staged) {
         if dims.is_some() {
-            emit(Event::Progress(t.id, 0.0));
+            emit(Event::Progress(t.id, base));
         }
     }
 
     let opts = settings.run_options(settings.model);
     let mut log = engine.run_dir(&work.input(), &work.output(), &opts, cancel, |done| {
-        let frac = done as f32 / count as f32 * 0.9;
+        let frac = base + done as f32 / count as f32 * (0.9 - base);
         for (t, dims) in chunk.iter().zip(&staged) {
             if dims.is_some() {
                 emit(Event::Progress(t.id, frac));
@@ -366,7 +387,7 @@ fn run_stills(
     let missing: Vec<usize> = (0..chunk.len())
         .filter(|&k| staged[k].is_some() && !work.output().join(format!("{k:05}.png")).exists())
         .collect();
-    if !missing.is_empty() {
+    if !missing.is_empty() && !redrawing {
         let retry = WorkDir::new()?;
         let ok: Vec<usize> = missing.par_iter().copied().filter(|&k| stage_png(&chunk[k].path, &chunk[k].edits, &retry.input(), k).is_ok()).collect();
         if !ok.is_empty() {
@@ -407,6 +428,64 @@ fn run_stills(
         }
     });
     Ok(())
+}
+
+/// Redraws each image in turn (one at a time, to stay within VRAM) and stages the results. Returns
+/// the sizes the images had before, which the final output size is based on.
+fn stage_redrawn(
+    engine: &Engine,
+    chunk: &[Task],
+    settings: &Settings,
+    work: &WorkDir,
+    cancel: &AtomicBool,
+    emit: &(dyn Fn(Event) + Sync),
+) -> Result<Vec<Option<(u32, u32)>>> {
+    let flux = Flux::locate().context("the redraw model is not installed")?;
+    let device = flux.device_for(engine, settings.gpu)?;
+    let mut staged = Vec::with_capacity(chunk.len());
+    for (k, t) in chunk.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        emit(Event::Progress(t.id, 0.0));
+        let res = (|| -> Result<(u32, u32)> {
+            let img = t.edits.pre.apply(open_image(&t.path).context("reading image")?.into_rgba8(), 1.0);
+            let out = work.input().join(format!("{k:05}.png"));
+            match &t.redrawn {
+                Some(r) => r.save(out)?,
+                None => flux
+                    .redraw(&img, &settings.redraw, device.as_deref(), &work.0, cancel, |p| emit(Event::Progress(t.id, p * REDRAW_SHARE)))?
+                    .save(out)?,
+            }
+            Ok(img.dimensions())
+        })();
+        match res {
+            Ok(dims) => staged.push(Some(dims)),
+            Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
+            Err(e) => {
+                emit(Event::Failed(t.id, format!("{e:#}")));
+                staged.push(None);
+            }
+        }
+    }
+    Ok(staged)
+}
+
+/// Redraws one file with its pre-upscale edits, exactly as a full run would.
+pub fn redraw_file(
+    engine: &Engine,
+    path: &Path,
+    pre: &Stage,
+    opts: &redraw::Options,
+    gpu: Option<u32>,
+    cancel: &AtomicBool,
+    progress: impl Fn(f32),
+) -> Result<RgbaImage> {
+    let flux = Flux::locate().context("the redraw model is not installed")?;
+    let device = flux.device_for(engine, gpu)?;
+    let img = pre.apply(open_image(path)?.into_rgba8(), 1.0);
+    let work = WorkDir::new()?;
+    flux.redraw(&img, opts, device.as_deref(), &work.0, cancel, progress)
 }
 
 /// Resamples to the requested size when the model's native scale differs.
@@ -494,7 +573,7 @@ fn save_still(img: &DynamicImage, out: &Path, s: &Settings) -> Result<()> {
 }
 
 fn run_gif(engine: &Engine, task: &Task, settings: &Settings, cancel: &AtomicBool, emit: &(dyn Fn(Event) + Sync)) -> Result<(u32, u32)> {
-    let Task { id, path, out, edits } = task;
+    let Task { id, path, out, edits, .. } = task;
     let id = *id;
     emit(Event::Progress(id, 0.0));
     let decoder = GifDecoder::new(BufReader::new(File::open(path)?)).context("opening GIF")?;

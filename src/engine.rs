@@ -356,7 +356,7 @@ fn check_sha(data: &[u8], expected: &str) -> Result<()> {
 
 /// Makes the kernel kill the engine if rimgup dies for any reason (crash, SIGKILL, closed
 /// terminal), so it can never linger holding the GPU and VRAM.
-fn kill_with_parent(cmd: &mut Command) {
+pub fn kill_with_parent(cmd: &mut Command) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;

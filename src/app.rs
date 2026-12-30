@@ -17,6 +17,7 @@ use image::{AnimationDecoder, RgbaImage};
 use crate::adjust::{self, Channel, Edits, Stage};
 use crate::engine::{Engine, Model};
 use crate::pipeline::{self, AnimFormat, Event, IMAGE_EXTS, OutFormat, Settings, Smoothing, WorkItem};
+use crate::redraw::{self, Flux, Mode};
 use crate::theme;
 
 const SETTINGS_KEY: &str = "settings";
@@ -63,6 +64,10 @@ enum Msg {
     LiveSource { id: usize, src: Result<LiveSource, String> },
     Rendered { id: usize, generation: u64, before: ColorImage, after: ColorImage },
     AiPreview { key: AiKey, result: Result<Arc<RgbaImage>, String> },
+    FluxProgress(f32),
+    FluxInstalled(Result<(), String>),
+    RedrawProgress(f32),
+    Redrawn { key: RedrawKey, result: Result<Arc<RgbaImage>, String> },
 }
 
 /// Sender that wakes the UI whenever a message is delivered.
@@ -216,6 +221,22 @@ struct LiveSource {
     histograms: Box<[[u32; 256]; 4]>,
 }
 
+/// Everything a redraw depends on. A finished redraw is only used while this still matches.
+#[derive(Clone, PartialEq)]
+struct RedrawKey {
+    id: usize,
+    pre: Stage,
+    opts: redraw::Options,
+    gpu: Option<u32>,
+}
+
+struct RedrawJob {
+    key: RedrawKey,
+    progress: f32,
+    cancel: Arc<AtomicBool>,
+    worker: std::thread::JoinHandle<()>,
+}
+
 /// Everything an AI preview depends on; a new one runs when this changes.
 #[derive(Clone, PartialEq)]
 struct AiKey {
@@ -227,6 +248,7 @@ struct AiKey {
     gpu: Option<u32>,
     tile: u32,
     tta: bool,
+    redraw: Option<RedrawKey>,
 }
 
 /// Everything a rendered live preview depends on.
@@ -236,6 +258,7 @@ struct RenderKey {
     edits: Edits,
     scale: u32,
     ai: Option<AiKey>,
+    redraw: Option<RedrawKey>,
 }
 
 struct RenderRequest {
@@ -245,6 +268,7 @@ struct RenderRequest {
     full: (u32, u32),
     scale: u32,
     ai: Option<Arc<RgbaImage>>,
+    redrawn: Option<Arc<RgbaImage>>,
     edits: Edits,
 }
 
@@ -292,6 +316,7 @@ impl Live {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Upscale,
+    Redraw,
     Adjust,
 }
 
@@ -320,6 +345,13 @@ pub struct App {
     /// Show the live edit instead of the saved result.
     live_mode: bool,
     live: Live,
+    /// Whether the redraw model is installed, its download progress and the last error.
+    flux_ready: bool,
+    flux_download: Option<(f32, Arc<AtomicBool>)>,
+    flux_error: Option<String>,
+    redraw_job: Option<RedrawJob>,
+    /// Finished redraws by item, reused by exports. In memory only.
+    redraws: HashMap<usize, (RedrawKey, Result<Arc<RgbaImage>, String>)>,
     notice: Option<(String, Color32)>,
     scanning: usize,
     tx: Tx,
@@ -369,6 +401,11 @@ impl App {
             edit_clipboard: None,
             live_mode: false,
             live: Live { renderer: Some(spawn_renderer(&tx)), ..Default::default() },
+            flux_ready: Flux::locate().is_some(),
+            flux_download: None,
+            flux_error: None,
+            redraw_job: None,
+            redraws: HashMap::new(),
             notice: None,
             scanning: 0,
             tx,
@@ -430,6 +467,33 @@ impl App {
                     let cancelled = result.as_ref().is_err_and(|e| e.contains("cancelled"));
                     if !cancelled && self.live.source().is_some_and(|s| s.id == key.id) {
                         self.live.ai = Some((key, result));
+                    }
+                }
+                Msg::FluxProgress(p) => {
+                    if let Some((progress, _)) = &mut self.flux_download {
+                        *progress = p;
+                    }
+                }
+                Msg::FluxInstalled(res) => {
+                    let cancelled = self.flux_download.take().is_some_and(|(_, c)| c.load(Ordering::Relaxed));
+                    match res {
+                        Ok(()) => {
+                            self.flux_ready = true;
+                            self.notice = Some(("Redraw model downloaded.".into(), theme::GOOD));
+                        }
+                        Err(_) if cancelled => {}
+                        Err(e) => self.flux_error = Some(e),
+                    }
+                }
+                Msg::RedrawProgress(p) => {
+                    if let Some(job) = &mut self.redraw_job {
+                        job.progress = p;
+                    }
+                }
+                Msg::Redrawn { key, result } => {
+                    let cancelled = self.redraw_job.take().is_some_and(|j| j.cancel.load(Ordering::Relaxed));
+                    if !cancelled && self.item(key.id).is_some() {
+                        self.redraws.insert(key.id, (key, result));
                     }
                 }
                 Msg::Preview { id, after, frames } => {
@@ -544,6 +608,13 @@ impl App {
         let running: HashSet<usize> = self.job.as_ref().map(|j| j.ids.iter().copied().collect()).unwrap_or_default();
         self.items.retain(|i| running.contains(&i.id) || keep(i));
         self.known = self.items.iter().map(|i| i.path.clone()).collect();
+        let ids: HashSet<usize> = self.items.iter().map(|i| i.id).collect();
+        self.redraws.retain(|id, _| ids.contains(id));
+        if let Some(job) = &self.redraw_job
+            && !ids.contains(&job.key.id)
+        {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
         if self.selected.is_some_and(|id| self.item(id).is_none()) {
             self.selected = None;
         }
@@ -552,7 +623,7 @@ impl App {
     fn start(&mut self) {
         let shared = Arc::new(self.edits.clone());
         let mut work = Vec::new();
-        for item in &mut self.items {
+        for item in &self.items {
             if matches!(item.status, Status::Pending | Status::Failed(_)) {
                 work.push(WorkItem {
                     id: item.id,
@@ -560,6 +631,7 @@ impl App {
                     edits: item.edits.clone().unwrap_or_else(|| shared.clone()),
                     overwrite: item.overwrite,
                     output: None,
+                    redrawn: self.redrawn_for(item.id),
                 });
             }
         }
@@ -592,13 +664,14 @@ impl App {
             edits: item.edits.clone().unwrap_or_else(|| Arc::new(self.edits.clone())),
             overwrite: true,
             output: Some(out),
+            redrawn: self.redrawn_for(id),
         };
         self.run_job(vec![work]);
     }
 
     fn run_job(&mut self, work: Vec<WorkItem>) {
         let EngineState::Ready(engine) = &self.engine else { return };
-        if work.is_empty() || self.job.is_some() {
+        if work.is_empty() || self.job.is_some() || self.redraw_job.is_some() {
             return;
         }
         let ids: Vec<usize> = work.iter().map(|w| w.id).collect();
@@ -615,6 +688,71 @@ impl App {
             pipeline::run(&engine, work, &settings, &flag, &|ev| tx.send(Msg::Pipeline(ev)));
         });
         self.job = Some(Job { cancel, worker: Some(worker), ids, started: Instant::now() });
+    }
+
+    /// The redraw item `id` would get with the current options, or `None` when it gets none.
+    fn redraw_key(&self, id: usize) -> Option<RedrawKey> {
+        let opts = &self.settings.redraw;
+        let item = self.item(id)?;
+        (opts.enabled && !item.is_gif).then(|| {
+            let mut opts = opts.clone();
+            if opts.mode == Mode::Restore {
+                opts.prompt.clear();
+            }
+            RedrawKey { id, pre: self.edits_for(Some(id)).pre.clone(), opts, gpu: self.settings.gpu }
+        })
+    }
+
+    /// A finished redraw of item `id` that still matches the current options.
+    fn redrawn_for(&self, id: usize) -> Option<Arc<RgbaImage>> {
+        let key = self.redraw_key(id)?;
+        self.redraws.get(&id).filter(|(k, _)| *k == key).and_then(|(_, r)| r.as_ref().ok().cloned())
+    }
+
+    /// Stores new redraw options and marks finished stills for processing again.
+    fn set_redraw(&mut self, opts: redraw::Options) {
+        self.settings.redraw = opts;
+        let mut reset = Vec::new();
+        for item in &mut self.items {
+            if !item.is_gif && item.status.output().is_some() {
+                item.status = Status::Pending;
+                reset.push(item.id);
+            }
+        }
+        if self.preview.id.is_some_and(|id| reset.contains(&id)) {
+            self.preview.after = None;
+            self.preview.after_requested = false;
+        }
+    }
+
+    fn start_redraw(&mut self, id: usize) {
+        let EngineState::Ready(engine) = &self.engine else { return };
+        if self.redraw_job.is_some() || self.job.is_some() {
+            return;
+        }
+        let (Some(key), Some(path)) = (self.redraw_key(id), self.item(id).map(|i| i.path.clone())) else { return };
+        self.live.stop_ai();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (engine, tx, flag, job_key) = (engine.clone(), self.tx.clone(), cancel.clone(), key.clone());
+        let worker = std::thread::spawn(move || {
+            let progress = |p| tx.send(Msg::RedrawProgress(p));
+            let result = pipeline::redraw_file(&engine, &path, &key.pre, &key.opts, key.gpu, &flag, progress)
+                .map(Arc::new)
+                .map_err(|e| format!("{e:#}"));
+            tx.send(Msg::Redrawn { key, result });
+        });
+        self.redraw_job = Some(RedrawJob { key: job_key, progress: 0.0, cancel, worker });
+    }
+
+    fn install_flux(&mut self) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.flux_download = Some((0.0, cancel.clone()));
+        self.flux_error = None;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let res = Flux::install(&cancel, |p| tx.send(Msg::FluxProgress(p))).map(|_| ()).map_err(|e| format!("{e:#}"));
+            tx.send(Msg::FluxInstalled(res));
+        });
     }
 
     fn install_engine(&mut self) {
@@ -760,10 +898,12 @@ impl App {
         let Some(src) = self.live.source() else { return };
         let (image, full, is_gif) = (src.image.clone(), src.full, src.is_gif);
         let edits = self.edits_for(Some(id)).clone();
+        let redrawn = self.redrawn_for(id);
+        let redraw_key = redrawn.is_some().then(|| self.redraw_key(id)).flatten();
 
         // AI preview: rerun (debounced) whenever its inputs change.
         let model = if is_gif { self.settings.gif_model } else { self.settings.model };
-        let wanted = (self.live.with_ai && self.has_model(model)).then(|| AiKey {
+        let wanted = (self.live.with_ai && self.has_model(model) && self.redraw_job.is_none()).then(|| AiKey {
             id,
             pre: edits.pre.clone(),
             model,
@@ -772,6 +912,7 @@ impl App {
             gpu: self.settings.gpu,
             tile: self.settings.tile,
             tta: self.settings.tta,
+            redraw: redraw_key.clone(),
         });
         match &wanted {
             Some(key) if self.live.ai.as_ref().is_none_or(|(k, _)| k != key) && self.live.ai_job.as_ref().is_none_or(|j| &j.key != key) => {
@@ -779,7 +920,7 @@ impl App {
                 let wait = std::time::Duration::from_millis(400).saturating_sub(since.elapsed());
                 if wait.is_zero() {
                     self.live.ai_changed = None;
-                    self.start_ai_preview(key.clone(), &image, full);
+                    self.start_ai_preview(key.clone(), &image, full, redrawn.clone());
                 } else {
                     self.tx.ctx.request_repaint_after(wait);
                 }
@@ -793,8 +934,8 @@ impl App {
             .as_ref()
             .and(self.live.ai.as_ref())
             .and_then(|(k, r)| r.as_ref().ok().map(|img| (k.clone(), img.clone())))
-            .filter(|(k, _)| k.id == id && k.scale == self.settings.scale);
-        let key = RenderKey { id, edits: edits.clone(), scale: self.settings.scale, ai: ai.as_ref().map(|(k, _)| k.clone()) };
+            .filter(|(k, _)| k.id == id && k.scale == self.settings.scale && k.redraw == redraw_key);
+        let key = RenderKey { id, edits: edits.clone(), scale: self.settings.scale, ai: ai.as_ref().map(|(k, _)| k.clone()), redraw: redraw_key };
         if self.live.sent.as_ref() != Some(&key) {
             self.live.sent = Some(key);
             self.live.generation += 1;
@@ -806,13 +947,14 @@ impl App {
                     full,
                     scale: self.settings.scale,
                     ai: ai.map(|(_, img)| img),
+                    redrawn,
                     edits,
                 });
             }
         }
     }
 
-    fn start_ai_preview(&mut self, key: AiKey, image: &Arc<RgbaImage>, full: (u32, u32)) {
+    fn start_ai_preview(&mut self, key: AiKey, image: &Arc<RgbaImage>, full: (u32, u32), redrawn: Option<Arc<RgbaImage>>) {
         let EngineState::Ready(engine) = &self.engine else { return };
         self.live.stop_ai();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -822,7 +964,10 @@ impl App {
         let worker = std::thread::spawn(move || {
             let result = (|| {
                 let src_scale = image.width() as f32 / full.0.max(1) as f32;
-                let input = key.pre.apply((*image).clone(), src_scale);
+                let input = match redrawn {
+                    Some(r) => (*r).clone(),
+                    None => key.pre.apply((*image).clone(), src_scale),
+                };
                 let up = pipeline::upscale_image(&engine, &input, key.model, &settings, key.smoothing, &flag)?;
                 Ok(Arc::new(fit_within(up, LIVE_AI_SIZE)))
             })()
@@ -870,19 +1015,132 @@ impl App {
 
     fn settings_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 8.0) / 2.0;
-            for (tab, label) in [(Tab::Upscale, "⬆  Upscale"), (Tab::Adjust, "🎨  Adjust")] {
+            let w = (ui.available_width() - 16.0) / 3.0;
+            for (tab, label) in [(Tab::Upscale, "⬆  Upscale"), (Tab::Redraw, "✨  Redraw"), (Tab::Adjust, "🎨  Adjust")] {
                 if segment(ui, label, self.tab == tab, w, 34.0).clicked() && self.tab != tab {
                     self.tab = tab;
-                    self.live_mode = tab == Tab::Adjust;
+                    self.live_mode = tab != Tab::Upscale;
                 }
             }
         });
         ui.add_space(2.0);
         match self.tab {
             Tab::Upscale => self.upscale_settings(ui),
+            Tab::Redraw => self.redraw_panel(ui),
             Tab::Adjust => self.adjust_panel(ui),
         }
+    }
+
+    fn redraw_panel(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            section(ui, "GENERATIVE REDRAW");
+            hint(ui, "FLUX.2 Klein repaints the image before it is upscaled. Great for small or damaged pictures, but it can change faces, text and small details.");
+            ui.add_space(4.0);
+            if !self.flux_ready {
+                self.flux_card(ui);
+                return;
+            }
+            let mut opts = self.settings.redraw.clone();
+            let locked = self.job.is_some() || self.redraw_job.is_some();
+            ui.add_enabled_ui(!locked, |ui| {
+                ui.checkbox(&mut opts.enabled, RichText::new("Redraw images before upscaling").strong());
+                ui.add_enabled_ui(opts.enabled, |ui| {
+                    section(ui, "MODE");
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 8.0) / 2.0;
+                        for (mode, label) in [(Mode::Restore, "Restore"), (Mode::Edit, "Edit")] {
+                            if segment(ui, label, opts.mode == mode, w, 30.0).clicked() {
+                                opts.mode = mode;
+                            }
+                        }
+                    });
+                    match opts.mode {
+                        Mode::Restore => {
+                            hint(ui, "Removes blur, noise and compression damage.");
+                            ui.checkbox(&mut opts.keep_colors, "Keep original colours");
+                        }
+                        Mode::Edit => {
+                            hint(ui, "Describe the change. Applies to every still in the queue.");
+                            ui.add(
+                                egui::TextEdit::multiline(&mut opts.prompt)
+                                    .desired_rows(4)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Make it golden hour. Keep everything else the same."),
+                            );
+                        }
+                    }
+                    section(ui, "VARIATION");
+                    ui.horizontal(|ui| {
+                        ui.label("Seed");
+                        ui.add(egui::DragValue::new(&mut opts.seed));
+                        if ui.button("Next variation").on_hover_text("The same seed always gives the same result").clicked() {
+                            opts.seed = opts.seed.wrapping_add(1);
+                        }
+                    });
+                });
+            });
+            if opts != self.settings.redraw {
+                self.set_redraw(opts);
+            }
+
+            section(ui, "PREVIEW");
+            if let Some(job) = &self.redraw_job {
+                ui.add(egui::ProgressBar::new(job.progress).fill(theme::ACCENT).desired_height(8.0));
+                ui.add_space(4.0);
+                if ui.button("Cancel redraw").clicked() {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                return;
+            }
+            let key = self.selected.and_then(|id| self.redraw_key(id));
+            let can_run = key.is_some() && self.job.is_none() && !self.settings.redraw.missing_prompt() && matches!(self.engine, EngineState::Ready(_));
+            let size = vec2(ui.available_width(), 34.0);
+            // A horizontal row centres the label in the full-width button.
+            if ui.horizontal(|ui| ui.add_enabled(can_run, accent_button("Redraw selected image", size))).inner.clicked()
+                && let Some(key) = &key
+            {
+                self.live_mode = true;
+                self.start_redraw(key.id);
+                return;
+            }
+            let last = key.as_ref().and_then(|k| self.redraws.get(&k.id).filter(|(c, _)| c == k));
+            match last {
+                Some((_, Ok(_))) => {
+                    ui.label(RichText::new("Shown in the preview. Upscaling or exporting uses this redraw.").color(theme::GOOD).size(12.5));
+                }
+                Some((_, Err(e))) => {
+                    ui.label(RichText::new(e).color(theme::BAD).size(12.5));
+                }
+                None if self.settings.redraw.enabled && self.selected.is_some() && key.is_none() => hint(ui, "GIFs are upscaled without a redraw."),
+                None => hint(ui, "Optional: check the result here first. Images you don't preview are redrawn when you upscale."),
+            }
+            hint(ui, "Works at about 1 megapixel, so large, detailed photos lose real detail. Prompts and previews stay in memory only.");
+        });
+    }
+
+    /// Offers the redraw model download.
+    fn flux_card(&mut self, ui: &mut egui::Ui) {
+        theme::card().stroke(Stroke::new(1.0, theme::ACCENT_DIM)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Set up redraw").strong().size(15.0));
+            let gb = redraw::download_bytes() as f64 / 1e9;
+            ui.label(RichText::new(format!("One-time {gb:.1} GB download into ~/.local/share/rimgup. Needs roughly 8 GB of VRAM.")).color(theme::MUTED));
+            if let Some((p, cancel)) = &self.flux_download {
+                ui.add(egui::ProgressBar::new(*p).fill(theme::ACCENT).show_percentage());
+                let stopping = cancel.load(Ordering::Relaxed);
+                if ui.add_enabled(!stopping, egui::Button::new("Cancel")).on_hover_text("You can resume later").clicked() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                return;
+            }
+            if let Some(e) = &self.flux_error {
+                ui.label(RichText::new(e).color(theme::BAD));
+            }
+            if ui.add(accent_button("Download", vec2(150.0, 34.0))).clicked() {
+                self.install_flux();
+            }
+        });
     }
 
     fn adjust_panel(&mut self, ui: &mut egui::Ui) {
@@ -1234,7 +1492,7 @@ impl App {
                         }
                     });
                 }
-                hint(ui, &format!("Files are named  name_x{}.ext", self.settings.scale));
+                hint(ui, &format!("Files are named  name{}_x{}.ext", self.settings.redraw.suffix(), self.settings.scale));
 
                 section(ui, "ADVANCED");
                 let combo_w = ui.available_width() - 88.0;
@@ -1486,11 +1744,15 @@ impl App {
                 _ => live.before.as_ref().map(Ok),
             };
             let with_ai = live.sent.as_ref().is_some_and(|k| k.ai.is_some());
-            let after_label = if with_ai { format!("Edited · AI {}×", self.settings.scale) } else { "Edited".to_string() };
+            let redrawn = live.sent.as_ref().is_some_and(|k| k.redraw.is_some());
+            let after_label = if redrawn { "Redrawn" } else { "Edited" };
+            let after_label = if with_ai { format!("{after_label} · AI {}×", self.settings.scale) } else { after_label.to_string() };
             let painter = draw_compare(ui, rect, &resp, &mut self.preview.view, before, live.after.as_ref(), ("Original", &after_label), false);
             if let Some(painter) = painter {
                 let mut status = Vec::new();
-                if live.ai_job.is_some() {
+                if self.redraw_job.as_ref().is_some_and(|j| Some(j.key.id) == live.target) {
+                    status.push("Redrawing…".to_string());
+                } else if live.ai_job.is_some() {
                     status.push("Running AI preview…".to_string());
                 } else if live.rendering() {
                     status.push("Rendering…".to_string());
@@ -1522,7 +1784,8 @@ impl App {
 
         ui.horizontal(|ui| {
             let model = if is_gif { self.settings.gif_model } else { self.settings.model };
-            let can_export = self.job.is_none() && matches!(self.engine, EngineState::Ready(_)) && self.has_model(model);
+            let redraw_ok = self.redraw_job.is_none() && (is_gif || !self.settings.redraw.enabled || !self.settings.redraw.missing_prompt());
+            let can_export = redraw_ok && self.job.is_none() && matches!(self.engine, EngineState::Ready(_)) && self.has_model(model);
             if ui
                 .add_enabled(can_export, accent_button("Export…", vec2(96.0, 30.0)))
                 .on_hover_text("Upscale this image with its edits and choose where to save it")
@@ -1595,6 +1858,11 @@ impl App {
                     let missing = self.missing_models();
                     let downloading = missing.iter().any(|m| self.model_downloads.contains_key(m));
                     let label = if downloading { "Downloading model…".to_string() } else { label };
+                    let needs_prompt = self.settings.redraw.enabled
+                        && self.settings.redraw.missing_prompt()
+                        && self.items.iter().any(|i| !i.is_gif && matches!(i.status, Status::Pending | Status::Failed(_)));
+                    let label = if needs_prompt { "Enter an edit first".to_string() } else { label };
+                    let ready = ready && !needs_prompt && self.redraw_job.is_none();
                     let resp = ui.add_enabled(ready && pending > 0 && !downloading, accent_button(&label, vec2(190.0, 38.0)));
                     if resp.clicked() {
                         if missing.is_empty() {
@@ -1649,6 +1917,7 @@ impl eframe::App for App {
             self.add_paths(dropped);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Delete))
+            && !ctx.egui_wants_keyboard_input()
             && let Some(id) = self.selected
         {
             self.remove(|i| i.id != id);
@@ -1697,6 +1966,14 @@ impl eframe::App for App {
             ai.cancel.store(true, Ordering::Relaxed);
             workers.push(ai.worker);
         }
+        if let Some(job) = self.redraw_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            workers.push(job.worker);
+        }
+        if let Some((_, cancel)) = &self.flux_download {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.redraws.clear();
         // Stop the live renderer and drop in-memory edits and previews.
         self.live = Live::default();
         self.edits = Edits::default();
@@ -2092,7 +2369,10 @@ fn render_live(req: &RenderRequest) -> (RgbaImage, RgbaImage) {
         Some(ai) => req.edits.post.apply((**ai).clone(), ai.width().max(ai.height()) as f32 / export_long),
         None => {
             let src_scale = req.source.width() as f32 / req.full.0.max(1) as f32;
-            let img = pre.apply((*req.source).clone(), src_scale);
+            let img = match &req.redrawn {
+                Some(r) => (**r).clone(),
+                None => pre.apply((*req.source).clone(), src_scale),
+            };
             let s = img.width().max(img.height()) as f32 / export_long;
             req.edits.post.apply(img, s)
         }

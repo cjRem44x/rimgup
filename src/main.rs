@@ -3,6 +3,7 @@ mod animenc;
 mod app;
 mod engine;
 mod pipeline;
+mod redraw;
 mod theme;
 
 use std::path::PathBuf;
@@ -40,8 +41,9 @@ pub fn on_terminate(f: impl Fn() + Send + 'static) {
 }
 
 const USAGE: &str = "usage: rimgup --cli [-m MODEL] [-g GIF_MODEL] [-s 2|3|4] [-o OUT_DIR] [--webp] \
-[--smooth off|light|strong] [--overwrite] FILES...
-models: photo anime fast lite hifi remacri ultrasharp ultramix";
+[--smooth off|light|strong] [--overwrite] [--redraw | --edit INSTRUCTION] [--seed N] [--new-colors] FILES...
+models: photo anime fast lite hifi remacri ultrasharp ultramix
+--redraw cleans up stills with FLUX.2 Klein before upscaling; --edit follows an instruction (GIFs are not redrawn)";
 
 fn parse_model(name: Option<&String>) -> Result<Model> {
     Ok(match name.map(String::as_str) {
@@ -77,6 +79,14 @@ fn cli(args: &[String]) -> Result<()> {
             }
             "-s" => settings.scale = it.next().and_then(|s| s.parse().ok()).filter(|s| (2..=4).contains(s)).ok_or_else(|| anyhow::anyhow!(USAGE))?,
             "-o" => settings.out_dir = it.next().map(PathBuf::from),
+            "--redraw" => settings.redraw.enabled = true,
+            "--edit" => {
+                settings.redraw.enabled = true;
+                settings.redraw.mode = redraw::Mode::Edit;
+                settings.redraw.prompt = it.next().filter(|p| !p.trim().is_empty()).cloned().ok_or_else(|| anyhow::anyhow!(USAGE))?;
+            }
+            "--seed" => settings.redraw.seed = it.next().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!(USAGE))?,
+            "--new-colors" => settings.redraw.keep_colors = false,
             "--overwrite" => settings.skip_existing = false,
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -109,12 +119,16 @@ fn cli(args: &[String]) -> Result<()> {
         eprintln!("Stopping…");
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
     });
+    if settings.redraw.enabled && redraw::Flux::locate().is_none() {
+        eprintln!("Downloading the redraw model ({:.1} GB) ...", redraw::download_bytes() as f64 / 1e9);
+        redraw::Flux::install(&cancel, |_| {})?;
+    }
     let names: Vec<_> = files.iter().map(|p| p.display().to_string()).collect();
     let edits = std::sync::Arc::new(adjust::Edits::default());
     let items = files
         .into_iter()
         .enumerate()
-        .map(|(id, path)| pipeline::WorkItem { id, path, edits: edits.clone(), overwrite: false, output: None })
+        .map(|(id, path)| pipeline::WorkItem { id, path, edits: edits.clone(), overwrite: false, output: None, redrawn: None })
         .collect();
     pipeline::run(&engine, items, &settings, &cancel, &|ev| match ev {
         Event::Done { id, output, size, secs } => {

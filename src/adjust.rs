@@ -620,6 +620,24 @@ fn guided(guide: &[f32], p: &[f32], w: usize, h: usize, r: usize, eps: f32) -> V
     (0..p.len()).into_par_iter().map(|i| ma[i] * guide[i] + mb[i]).collect()
 }
 
+/// Gives `img` the broad colour and brightness of `reference` (same size) while keeping its own
+/// fine detail. The correction loosely follows the edges in `img`: enough to avoid halos next to
+/// strong edges, not so much that it flattens line art.
+pub fn match_colors(img: &mut RgbaImage, reference: &RgbaImage) {
+    assert_eq!(img.dimensions(), reference.dimensions());
+    let mut p = Planes::from_image(img);
+    let target = Planes::from_image(reference);
+    let guide = p.luma();
+    let r = ((p.w.max(p.h) as f32 * 0.012).round() as usize).max(1);
+    let (w, h) = (p.w, p.h);
+    for (own, want) in [(&mut p.r, &target.r), (&mut p.g, &target.g), (&mut p.b, &target.b)] {
+        let diff: Vec<f32> = want.par_iter().zip(own.par_iter()).map(|(a, b)| a - b).collect();
+        let fix = guided(&guide, &diff, w, h, r, 0.04);
+        own.par_iter_mut().zip(&fix).for_each(|(v, d)| *v += d);
+    }
+    p.write(img);
+}
+
 /// Non-local means denoising of one plane: each pixel becomes a weighted average of nearby
 /// pixels whose surrounding 5×5 patch looks similar. `strength` is the filter parameter h.
 fn nlm(y: &[f32], w: usize, h: usize, strength: f32) -> Vec<f32> {
@@ -740,6 +758,17 @@ mod tests {
         }
         let g = guided(&flat, &flat, 40, 30, 3, 0.002);
         assert!(g.iter().all(|v| (v - 0.4).abs() < 1e-4));
+    }
+
+    #[test]
+    fn match_colors_restores_a_shift() {
+        let want = test_image();
+        let mut img = want.clone();
+        img.pixels_mut().for_each(|p| p.0[0] = p.0[0].saturating_add(60));
+        let err = |a: &RgbaImage| a.pixels().zip(want.pixels()).map(|(a, b)| a.0[0].abs_diff(b.0[0]) as u64).sum::<u64>();
+        let before = err(&img);
+        match_colors(&mut img, &want);
+        assert!(err(&img) * 4 < before, "{} vs {before}", err(&img));
     }
 
     #[test]
