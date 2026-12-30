@@ -43,7 +43,8 @@ pub fn on_terminate(f: impl Fn() + Send + 'static) {
 const USAGE: &str = "usage: rimgup --cli [-m MODEL] [-g GIF_MODEL] [-s 2|3|4] [-o OUT_DIR] [--webp] \
 [--smooth off|light|strong] [--overwrite] [--redraw | --edit INSTRUCTION] [--seed N] [--new-colors] [--no-upscale] FILES...
 models: photo anime fast lite hifi remacri ultrasharp ultramix
---redraw cleans up stills with FLUX.2 Klein before upscaling; --edit follows an instruction (GIFs are not redrawn)\n--no-upscale saves the redraw itself";
+--redraw cleans up stills with FLUX.2 Klein before upscaling; --edit follows an instruction (GIFs are not redrawn)\n--no-upscale saves the redraw itself\n\
+rimgup --cli --generate PROMPT [--shape 1:1|3:2|16:9|2:3|9:16] [--count N] [--seed N] [-o OUT_DIR]  creates images from text";
 
 fn parse_model(name: Option<&String>) -> Result<Model> {
     Ok(match name.map(String::as_str) {
@@ -64,6 +65,8 @@ fn cli(args: &[String]) -> Result<()> {
     let mut settings = Settings { skip_existing: true, ..Settings::default() };
     let mut files = Vec::new();
     let mut step = Step::Upscale;
+    let mut generate: Option<redraw::Generate> = None;
+    let (mut shape, mut count) = (redraw::Shape::Square, 1);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -86,6 +89,15 @@ fn cli(args: &[String]) -> Result<()> {
                 settings.redraw.mode = redraw::Mode::Edit;
                 settings.redraw.prompt = it.next().filter(|p| !p.trim().is_empty()).cloned().ok_or_else(|| anyhow::anyhow!(USAGE))?;
             }
+            "--generate" => {
+                let prompt = it.next().filter(|p| !p.trim().is_empty()).cloned().ok_or_else(|| anyhow::anyhow!(USAGE))?;
+                generate = Some(redraw::Generate { prompt, shape, seed: 0 });
+            }
+            "--shape" => {
+                let name = it.next().map(String::as_str);
+                shape = redraw::Shape::ALL.into_iter().find(|s| Some(s.label()) == name).ok_or_else(|| anyhow::anyhow!(USAGE))?;
+            }
+            "--count" => count = it.next().and_then(|s| s.parse().ok()).filter(|n| (1..=100).contains(n)).ok_or_else(|| anyhow::anyhow!(USAGE))?,
             "--seed" => settings.redraw.seed = it.next().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!(USAGE))?,
             "--no-upscale" => step = Step::Redraw,
             "--new-colors" => settings.redraw.keep_colors = false,
@@ -97,7 +109,7 @@ fn cli(args: &[String]) -> Result<()> {
             f => files.push(PathBuf::from(f)),
         }
     }
-    if files.is_empty() || (step == Step::Redraw && !settings.redraw.enabled) {
+    if generate.is_some() != files.is_empty() || (step == Step::Redraw && !settings.redraw.enabled) {
         bail!(USAGE);
     }
 
@@ -121,9 +133,19 @@ fn cli(args: &[String]) -> Result<()> {
         eprintln!("Stopping…");
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
     });
-    if settings.redraw.enabled && redraw::Flux::locate().is_none() {
-        eprintln!("Downloading the redraw model ({:.1} GB) ...", redraw::download_bytes() as f64 / 1e9);
+    if (settings.redraw.enabled || generate.is_some()) && redraw::Flux::locate().is_none() {
+        eprintln!("Downloading the image model ({:.1} GB) ...", redraw::download_bytes() as f64 / 1e9);
         redraw::Flux::install(&cancel, |_| {})?;
+    }
+    if let Some(spec) = generate {
+        let specs = (0..count).map(|i| redraw::Generate { shape, seed: settings.redraw.seed.wrapping_add(i), ..spec.clone() }).collect();
+        let dir = settings.out_dir.clone().unwrap_or_default();
+        return pipeline::generate(&engine, specs, settings.gpu, &cancel, |_| {}, |spec, img| {
+            let (out, (w, h)) = (dir.join(spec.file_name()), img.dimensions());
+            pipeline::save(img, &out, &settings)?;
+            println!("ok    seed {} -> {} ({w}x{h})", spec.seed, out.display());
+            Ok(())
+        });
     }
     let names: Vec<_> = files.iter().map(|p| p.display().to_string()).collect();
     let edits = std::sync::Arc::new(adjust::Edits::default());

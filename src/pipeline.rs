@@ -157,6 +157,8 @@ pub enum Step {
     Redraw,
     /// Only the edits, at the original size.
     Adjust,
+    /// The working image as it is.
+    Keep,
 }
 
 /// Largest result kept in memory as a working image, in pixels (4 bytes each).
@@ -221,6 +223,7 @@ pub fn output_path(input: &Path, s: &Settings, step: Step) -> PathBuf {
     let tag = match step {
         Step::Redraw => s.redraw.tag(),
         Step::Adjust => "_adjusted".into(),
+        Step::Keep => String::new(),
         Step::Upscale if is_gif(input) => format!("_x{}", s.scale),
         Step::Upscale => format!("{}_x{}", s.redraw.suffix(), s.scale),
     };
@@ -546,8 +549,10 @@ fn render(engine: &Engine, item: &WorkItem, settings: &Settings, cancel: &Atomic
         Some(r) => Ok((**r).clone()),
         None => redraw_image(engine, &img, &settings.redraw, settings.gpu, cancel, progress),
     };
-    let img = edits.pre.apply(load(&item.path, &item.source)?, 1.0);
+    let img = load(&item.path, &item.source)?;
+    let img = if item.step == Step::Keep { img } else { edits.pre.apply(img, 1.0) };
     match item.step {
+        Step::Keep => Ok(img),
         Step::Adjust => Ok(edits.post.apply(img, 1.0)),
         Step::Redraw => redraw(img, &progress),
         Step::Upscale => {
@@ -576,6 +581,32 @@ pub fn redraw_file(
     progress: impl Fn(f32),
 ) -> Result<RgbaImage> {
     redraw_image(engine, &pre.apply(load(path, source)?, 1.0), opts, gpu, cancel, progress)
+}
+
+/// Creates images one after another, passing each to `done` as soon as it is ready. The model is
+/// unloaded after every image. `progress` receives 0..=1 over all of them.
+pub fn generate(
+    engine: &Engine,
+    specs: Vec<redraw::Generate>,
+    gpu: Option<u32>,
+    cancel: &AtomicBool,
+    progress: impl Fn(f32),
+    mut done: impl FnMut(redraw::Generate, RgbaImage) -> Result<()>,
+) -> Result<()> {
+    let flux = Flux::locate().context("the image model is not installed")?;
+    let device = flux.device_for(engine, gpu)?;
+    let work = WorkDir::new()?;
+    let n = specs.len() as f32;
+    for (i, spec) in specs.into_iter().enumerate() {
+        let img = flux.generate(&spec, device.as_deref(), &work.0, cancel, |p| progress((i as f32 + p) / n))?;
+        done(spec, img)?;
+    }
+    Ok(())
+}
+
+/// Saves a finished image, choosing the format by extension.
+pub fn save(img: RgbaImage, out: &Path, settings: &Settings) -> Result<()> {
+    save_still(&DynamicImage::ImageRgba8(img), out, settings)
 }
 
 fn redraw_image(
@@ -696,7 +727,7 @@ fn run_gif(engine: &Engine, task: &Task, step: Step, settings: &Settings, cancel
     let upscale = match step {
         Step::Upscale => true,
         Step::Adjust => false,
-        Step::Redraw => bail!("GIFs can't be redrawn"),
+        Step::Redraw | Step::Keep => bail!("this isn't available for GIFs"),
     };
     let scale = if upscale { settings.scale } else { 1 };
     emit(Event::Progress(id, 0.0));

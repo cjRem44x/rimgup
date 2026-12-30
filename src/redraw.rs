@@ -1,4 +1,4 @@
-//! Optional generative redraw with FLUX.2 Klein 4B, run through stable-diffusion.cpp.
+//! Text-to-image and generative redraw with FLUX.2 Klein 4B, run through stable-diffusion.cpp.
 //!
 //! Like the upscaler it is a separate Vulkan program that is started per image and exits when it
 //! is done, so its RAM and VRAM are always released.
@@ -120,6 +120,57 @@ impl Options {
     }
 }
 
+/// Shape of a generated image, always about one megapixel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Square,
+    Landscape,
+    Wide,
+    Portrait,
+    Tall,
+}
+
+impl Shape {
+    pub const ALL: [Shape; 5] = [Shape::Square, Shape::Landscape, Shape::Wide, Shape::Portrait, Shape::Tall];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Shape::Square => "1:1",
+            Shape::Landscape => "3:2",
+            Shape::Wide => "16:9",
+            Shape::Portrait => "2:3",
+            Shape::Tall => "9:16",
+        }
+    }
+
+    pub fn size(self) -> (u32, u32) {
+        match self {
+            Shape::Square => (1024, 1024),
+            Shape::Landscape => (1248, 832),
+            Shape::Wide => (1360, 768),
+            Shape::Portrait => (832, 1248),
+            Shape::Tall => (768, 1360),
+        }
+    }
+}
+
+/// One image to create from text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Generate {
+    pub prompt: String,
+    pub shape: Shape,
+    pub seed: u32,
+}
+
+impl Generate {
+    /// File name for the result. The same settings always give the same image and name; the
+    /// prompt itself is not revealed.
+    pub fn file_name(&self) -> String {
+        let hash = Sha256::digest(format!("{}\0{:?}\0{}", self.prompt.trim(), self.shape, self.seed));
+        format!("generated-{:02x}{:02x}{:02x}.png", hash[0], hash[1], hash[2])
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Flux {
     dir: PathBuf,
@@ -180,6 +231,36 @@ impl Flux {
             .with_context(|| format!("the redraw engine can't use {name}; set GPU to Auto"))
     }
 
+    /// Creates an image from text alone. `work` is an existing scratch folder. Blocks until the
+    /// engine has exited.
+    pub fn generate(&self, spec: &Generate, device: Option<&str>, work: &Path, cancel: &AtomicBool, progress: impl Fn(f32)) -> Result<RgbaImage> {
+        if spec.prompt.trim().is_empty() {
+            bail!("describe the image first");
+        }
+        let output = work.join("generated.png");
+        let _ = std::fs::remove_file(&output);
+        run(self.command(spec.prompt.trim(), spec.shape.size(), spec.seed, device, &output), cancel, progress)?;
+        Ok(image::open(&output).context("the image engine produced no image")?.into_rgba8())
+    }
+
+    fn command(&self, prompt: &str, (w, h): (u32, u32), seed: u32, device: Option<&str>, output: &Path) -> Command {
+        let mut cmd = Command::new(self.dir.join("bin").join(BIN_NAME));
+        cmd.arg("--diffusion-model").arg(self.dir.join(DIFFUSION.file));
+        cmd.arg("--llm").arg(self.dir.join(TEXT_ENCODER.file));
+        cmd.arg("--vae").arg(self.dir.join(VAE.file));
+        cmd.arg("-o").arg(output);
+        cmd.args(["-p", prompt]);
+        cmd.args(["-W", &w.to_string(), "-H", &h.to_string()]);
+        cmd.args(["--steps", &STEPS.to_string(), "--seed", &seed.to_string()]);
+        cmd.args(["--cfg-scale", "1.0", "--sampling-method", "euler"]);
+        // Only the part in use sits in VRAM. Metadata would embed the prompt in the file.
+        cmd.args(["--offload-to-cpu", "--disable-image-metadata"]);
+        if let Some(d) = device {
+            cmd.args(["--backend", d]);
+        }
+        cmd
+    }
+
     /// Redraws `img` at about one megapixel with the same shape. `work` is an existing scratch
     /// folder. Blocks until the engine has exited.
     pub fn redraw(
@@ -205,20 +286,8 @@ impl Flux {
         flat.save(&input)?;
         let _ = std::fs::remove_file(&output);
 
-        let mut cmd = Command::new(self.dir.join("bin").join(BIN_NAME));
-        cmd.arg("--diffusion-model").arg(self.dir.join(DIFFUSION.file));
-        cmd.arg("--llm").arg(self.dir.join(TEXT_ENCODER.file));
-        cmd.arg("--vae").arg(self.dir.join(VAE.file));
-        cmd.arg("-r").arg(&input).arg("-o").arg(&output);
-        cmd.args(["-p", opts.prompt()]);
-        cmd.args(["-W", &w.to_string(), "-H", &h.to_string()]);
-        cmd.args(["--steps", &STEPS.to_string(), "--seed", &opts.seed.to_string()]);
-        cmd.args(["--cfg-scale", "1.0", "--sampling-method", "euler"]);
-        // Only the part in use sits in VRAM. Metadata would embed the prompt in the file.
-        cmd.args(["--offload-to-cpu", "--disable-image-metadata"]);
-        if let Some(d) = device {
-            cmd.args(["--backend", d]);
-        }
+        let mut cmd = self.command(opts.prompt(), (w, h), opts.seed, device, &output);
+        cmd.arg("-r").arg(&input);
         run(cmd, cancel, progress)?;
 
         let mut out = image::open(&output).context("the redraw engine produced no image")?.into_rgba8();
@@ -439,6 +508,18 @@ mod tests {
         let list = "Vulkan0\tCard A\nVulkan1\tCard B\nVulkan2\tCard A\nCPU\tCard A cpu\n";
         assert_eq!(find_device(list, "Card A", 1).as_deref(), Some("Vulkan2"));
         assert_eq!(find_device(list, "Card C", 0), None);
+    }
+
+    #[test]
+    fn generated_images_have_valid_sizes_and_names() {
+        for shape in Shape::ALL {
+            let (w, h) = shape.size();
+            assert!(w % 16 == 0 && h % 16 == 0 && (900_000..=1_100_000).contains(&(w * h)), "{shape:?}");
+        }
+        let a = Generate { prompt: "a cat".into(), shape: Shape::Square, seed: 1 };
+        assert_eq!(a.file_name(), a.clone().file_name());
+        assert_ne!(a.file_name(), Generate { seed: 2, ..a.clone() }.file_name());
+        assert_ne!(a.file_name(), Generate { shape: Shape::Wide, ..a.clone() }.file_name());
     }
 
     #[test]

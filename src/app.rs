@@ -17,7 +17,7 @@ use image::{AnimationDecoder, RgbaImage};
 use crate::adjust::{self, Channel, Edits, Stage};
 use crate::engine::{Engine, Model};
 use crate::pipeline::{self, AnimFormat, Event, IMAGE_EXTS, OutFormat, Settings, Smoothing, Step, WorkItem};
-use crate::redraw::{self, Flux, Mode};
+use crate::redraw::{self, Flux, Generate, Mode, Shape};
 use crate::theme;
 
 const SETTINGS_KEY: &str = "settings";
@@ -68,6 +68,9 @@ enum Msg {
     FluxProgress(f32),
     FluxInstalled(Result<(), String>),
     RedrawProgress(f32),
+    GenerateProgress(f32),
+    Generated(Generate, Arc<RgbaImage>),
+    GenerateDone(Result<(), String>),
     Redrawn { key: RedrawKey, result: Result<Arc<RgbaImage>, String> },
 }
 
@@ -134,11 +137,44 @@ struct Item {
     overwrite: bool,
     /// The working image once steps were applied; `None` uses the file. In memory only.
     source: Option<Arc<RgbaImage>>,
+    /// For images made from text, which have no file: how and what was generated.
+    generated: Option<(Generate, Arc<RgbaImage>)>,
     /// Counts changes to the working image.
     revision: u64,
     /// The working image already includes a redraw, so upscaling doesn't redraw it again.
     redraw_applied: bool,
     undo: Vec<Snapshot>,
+}
+
+impl Item {
+    fn new(id: usize, path: PathBuf) -> Item {
+        Item {
+            id,
+            name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            is_gif: pipeline::is_gif(&path),
+            bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+            path,
+            dims: None,
+            status: Status::Pending,
+            thumb: None,
+            thumb_requested: false,
+            edits: None,
+            overwrite: false,
+            source: None,
+            generated: None,
+            revision: 0,
+            redraw_applied: false,
+            undo: Vec::new(),
+        }
+    }
+
+    /// Whether the working image differs from the original.
+    fn has_steps(&self) -> bool {
+        match (&self.source, &self.generated) {
+            (Some(s), Some((_, g))) => !Arc::ptr_eq(s, g),
+            (s, _) => s.is_some(),
+        }
+    }
 }
 
 const MAX_UNDO: usize = 5;
@@ -262,6 +298,20 @@ struct RedrawKey {
     gpu: Option<u32>,
 }
 
+/// Choices in the Generate tab. In memory only.
+struct GenerateOptions {
+    spec: Generate,
+    /// Pick a new seed on every run.
+    random_seed: bool,
+    count: u32,
+}
+
+struct GenerateJob {
+    progress: f32,
+    cancel: Arc<AtomicBool>,
+    worker: std::thread::JoinHandle<()>,
+}
+
 struct RedrawJob {
     key: RedrawKey,
     progress: f32,
@@ -349,6 +399,7 @@ impl Live {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Upscale,
+    Generate,
     Redraw,
     Adjust,
 }
@@ -383,6 +434,9 @@ pub struct App {
     flux_download: Option<(f32, Arc<AtomicBool>)>,
     flux_error: Option<String>,
     redraw_job: Option<RedrawJob>,
+    generate: GenerateOptions,
+    generate_job: Option<GenerateJob>,
+    generate_error: Option<String>,
     /// Finished redraws by item, reused by exports. In memory only.
     redraws: HashMap<usize, (RedrawKey, Result<Arc<RgbaImage>, String>)>,
     notice: Option<(String, Color32)>,
@@ -439,6 +493,13 @@ impl App {
             flux_download: None,
             flux_error: None,
             redraw_job: None,
+            generate: GenerateOptions {
+                spec: Generate { prompt: String::new(), shape: Shape::Square, seed: 42 },
+                random_seed: true,
+                count: 1,
+            },
+            generate_job: None,
+            generate_error: None,
             redraws: HashMap::new(),
             notice: None,
             scanning: 0,
@@ -513,7 +574,7 @@ impl App {
                     match res {
                         Ok(()) => {
                             self.flux_ready = true;
-                            self.notice = Some(("Redraw model downloaded.".into(), theme::good()));
+                            self.notice = Some(("Image model downloaded.".into(), theme::good()));
                         }
                         Err(_) if cancelled => {}
                         Err(e) => self.flux_error = Some(e),
@@ -522,6 +583,20 @@ impl App {
                 Msg::RedrawProgress(p) => {
                     if let Some(job) = &mut self.redraw_job {
                         job.progress = p;
+                    }
+                }
+                Msg::GenerateProgress(p) => {
+                    if let Some(job) = &mut self.generate_job {
+                        job.progress = p;
+                    }
+                }
+                Msg::Generated(spec, image) => self.add_generated(spec, image),
+                Msg::GenerateDone(result) => {
+                    let cancelled = self.generate_job.take().is_some_and(|j| j.cancel.load(Ordering::Relaxed));
+                    if let Err(e) = result
+                        && !cancelled
+                    {
+                        self.generate_error = Some(e);
                     }
                 }
                 Msg::Redrawn { key, result } => {
@@ -628,23 +703,7 @@ impl App {
             }
             let id = self.next_id;
             self.next_id += 1;
-            self.items.push(Item {
-                id,
-                name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-                is_gif: pipeline::is_gif(&path),
-                bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
-                path,
-                dims: None,
-                status: Status::Pending,
-                thumb: None,
-                thumb_requested: false,
-                edits: None,
-                overwrite: false,
-                source: None,
-                revision: 0,
-                redraw_applied: false,
-                undo: Vec::new(),
-            });
+            self.items.push(Item::new(id, path));
             added += 1;
         }
         if self.selected.is_none() && added > 0 {
@@ -714,7 +773,8 @@ impl App {
         let Some(item) = self.item(id) else { return };
         let default = pipeline::output_path(&item.path, &Settings { out_dir: None, ..self.settings.clone() }, step);
         let mut dialog = rfd::FileDialog::new().set_title("Export").set_file_name(default.file_name().unwrap_or_default().to_string_lossy());
-        if let Some(dir) = item.path.parent() {
+        // Generated images point at a folder that may not exist yet.
+        if let Some(dir) = item.path.ancestors().skip(1).find(|d| d.is_dir()) {
             dialog = dialog.set_directory(dir);
         }
         dialog = if item.is_gif {
@@ -756,6 +816,7 @@ impl App {
         match step {
             Step::Redraw => edits.pre = Stage::default(),
             Step::Upscale | Step::Adjust => edits = Edits::default(),
+            Step::Keep => {}
         }
         let own = (edits != self.edits).then(|| Arc::new(edits));
         let Some(idx) = self.items.iter().position(|i| i.id == id) else { return };
@@ -781,7 +842,7 @@ impl App {
     /// Drops every applied step; the file itself was never changed.
     fn revert(&mut self, id: usize) {
         let Some(item) = self.item_mut(id) else { return };
-        item.source = None;
+        item.source = item.generated.as_ref().map(|(_, image)| image.clone());
         item.redraw_applied = false;
         item.undo.clear();
         self.source_changed(id);
@@ -808,7 +869,7 @@ impl App {
 
     fn run_job(&mut self, work: Vec<WorkItem>, single: Option<Single>) {
         let EngineState::Ready(engine) = &self.engine else { return };
-        if work.is_empty() || self.job.is_some() || self.redraw_job.is_some() {
+        if work.is_empty() || self.job.is_some() || self.model_busy() {
             return;
         }
         let ids: Vec<usize> = work.iter().map(|w| w.id).collect();
@@ -872,7 +933,7 @@ impl App {
 
     fn start_redraw(&mut self, id: usize) {
         let EngineState::Ready(engine) = &self.engine else { return };
-        if self.redraw_job.is_some() || self.job.is_some() {
+        if self.model_busy() || self.job.is_some() {
             return;
         }
         let (Some(key), Some((path, source))) = (self.redraw_key(id), self.item(id).map(|i| (i.path.clone(), i.source.clone()))) else { return };
@@ -887,6 +948,57 @@ impl App {
             tx.send(Msg::Redrawn { key, result });
         });
         self.redraw_job = Some(RedrawJob { key: job_key, progress: 0.0, cancel, worker });
+    }
+
+    /// Whether the image model is generating or previewing a redraw right now.
+    fn model_busy(&self) -> bool {
+        self.redraw_job.is_some() || self.generate_job.is_some()
+    }
+
+    fn start_generate(&mut self) {
+        let EngineState::Ready(engine) = &self.engine else { return };
+        if self.model_busy() || self.job.is_some() {
+            return;
+        }
+        self.live.stop_ai();
+        self.generate_error = None;
+        let options = &mut self.generate;
+        if options.random_seed {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            options.spec.seed = now.subsec_nanos() ^ now.as_secs() as u32;
+        }
+        let specs: Vec<Generate> =
+            (0..options.count).map(|i| Generate { seed: options.spec.seed.wrapping_add(i), ..options.spec.clone() }).collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (engine, tx, flag, gpu) = (engine.clone(), self.tx.clone(), cancel.clone(), self.settings.gpu);
+        let worker = std::thread::spawn(move || {
+            let progress = |p| tx.send(Msg::GenerateProgress(p));
+            let done = |spec, img| {
+                tx.send(Msg::Generated(spec, Arc::new(img)));
+                Ok(())
+            };
+            let result = pipeline::generate(&engine, specs, gpu, &flag, progress, done).map_err(|e| format!("{e:#}"));
+            tx.send(Msg::GenerateDone(result));
+        });
+        self.generate_job = Some(GenerateJob { progress: 0.0, cancel, worker });
+    }
+
+    /// Queues an image made from text. It has no file, only a place to save results next to.
+    fn add_generated(&mut self, spec: Generate, image: Arc<RgbaImage>) {
+        let dir = dirs::picture_dir().or_else(dirs::home_dir).unwrap_or_default().join("rimgup");
+        let path = dir.join(spec.file_name());
+        if !self.known.insert(path.clone()) {
+            // The same prompt, shape and seed give the same image.
+            self.selected = self.items.iter().find(|i| i.path == path).map(|i| i.id);
+            return;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.items.push(Item { source: Some(image.clone()), generated: Some((spec, image)), ..Item::new(id, path) });
+        self.selected = Some(id);
+        if self.tab == Tab::Generate {
+            self.live_mode = true;
+        }
     }
 
     fn install_flux(&mut self) {
@@ -970,7 +1082,13 @@ impl App {
         if self.preview.id != self.selected {
             self.preview.reset(self.selected);
             if let Some(item) = self.selected.and_then(|id| self.item(id)) {
-                spawn_preview_load(item.id, item.path.clone(), false, &self.tx);
+                match &item.generated {
+                    Some((_, img)) => {
+                        let image = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                        self.tx.send(Msg::Preview { id: item.id, after: false, frames: Ok(vec![(image, 0.0)]) });
+                    }
+                    None => spawn_preview_load(item.id, item.path.clone(), false, &self.tx),
+                }
             }
         }
         let Some(id) = self.preview.id else { return };
@@ -1053,6 +1171,9 @@ impl App {
         if redraw_tab && !self.live.with_ai {
             edits.post = Stage::default();
         }
+        if self.tab == Tab::Generate {
+            edits = Edits::default();
+        }
         let item = self.item(id);
         let revision = item.map_or(0, |i| i.revision);
         let show_redraw = redraw_tab || self.live.with_ai && item.is_some_and(|i| self.redraws_on_upscale(i));
@@ -1061,7 +1182,7 @@ impl App {
 
         // AI preview: rerun (debounced) whenever its inputs change.
         let model = if is_gif { self.settings.gif_model } else { self.settings.model };
-        let wanted = (self.live.with_ai && self.has_model(model) && self.redraw_job.is_none()).then(|| AiKey {
+        let wanted = (self.live.with_ai && self.has_model(model) && !self.model_busy() && self.tab != Tab::Generate).then(|| AiKey {
             id,
             revision,
             pre: edits.pre.clone(),
@@ -1184,8 +1305,9 @@ impl App {
 
     fn settings_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let w = (ui.available_width() - 16.0) / 3.0;
-            for (tab, label) in [(Tab::Upscale, "⬆ Upscale"), (Tab::Redraw, "✨ Redraw"), (Tab::Adjust, "🎨 Adjust")] {
+            let w = (ui.available_width() - 24.0) / 4.0;
+            ui.spacing_mut().button_padding.x = 2.0;
+            for (tab, label) in [(Tab::Upscale, "Upscale"), (Tab::Generate, "Generate"), (Tab::Redraw, "Redraw"), (Tab::Adjust, "Adjust")] {
                 if segment(ui, label, self.tab == tab, w, 34.0).clicked() && self.tab != tab {
                     self.tab = tab;
                     self.live_mode = tab != Tab::Upscale;
@@ -1196,6 +1318,7 @@ impl App {
         egui::Panel::bottom("tab_actions").resizable(false).frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(0, 6))).show(ui, |ui| self.tab_actions(ui));
         match self.tab {
             Tab::Upscale => self.upscale_settings(ui),
+            Tab::Generate => self.generate_panel(ui),
             Tab::Redraw => self.redraw_panel(ui),
             Tab::Adjust => self.adjust_panel(ui),
         }
@@ -1207,9 +1330,10 @@ impl App {
             hint(ui, "Select an image to apply or export.");
             return;
         };
-        let (id, is_gif, applied, steps) = (item.id, item.is_gif, item.source.is_some(), item.undo.len());
+        let (id, is_gif, applied, steps) = (item.id, item.is_gif, item.has_steps(), item.undo.len());
+        let generated = item.generated.is_some();
         let adjusted = !self.edits_for(Some(id)).is_identity();
-        let idle = self.job.is_none() && self.redraw_job.is_none() && matches!(self.engine, EngineState::Ready(_));
+        let idle = self.job.is_none() && !self.model_busy() && matches!(self.engine, EngineState::Ready(_));
         let (step, name, about, can_apply, can_export) = match self.tab {
             Tab::Upscale => {
                 let ok = self.has_model(if is_gif { self.settings.gif_model } else { self.settings.model })
@@ -1225,15 +1349,23 @@ impl App {
                 (Step::Redraw, "redraw", about.to_string(), ok, ok)
             }
             Tab::Adjust => (Step::Adjust, "adjusted", "Adjustments only, no upscaling.".to_string(), adjusted, adjusted || applied),
+            Tab::Generate if generated => (Step::Keep, "image", "Saves the current image as it is.".to_string(), false, true),
+            Tab::Generate => {
+                hint(ui, "New images join the queue. Use the other tabs to work on them.");
+                return;
+            }
         };
         hint(ui, &if is_gif { format!("{about} GIFs can only be exported.") } else { about });
         ui.horizontal(|ui| {
-            let size = vec2((ui.available_width() - 8.0) / 2.0, 34.0);
-            let apply = ui
-                .add_enabled(idle && can_apply && !is_gif, egui::Button::new(RichText::new("Apply to image").strong()).min_size(size))
-                .on_hover_text("Make the result the current image, so other tabs build on it. Your file is not changed.");
-            if apply.clicked() {
-                self.apply(id, step);
+            let full = ui.available_width();
+            let size = vec2(if step == Step::Keep { full } else { (full - 8.0) / 2.0 }, 34.0);
+            if step != Step::Keep {
+                let apply = ui
+                    .add_enabled(idle && can_apply && !is_gif, egui::Button::new(RichText::new("Apply to image").strong()).min_size(size))
+                    .on_hover_text("Make the result the current image, so other tabs build on it. Your file is not changed.");
+                if apply.clicked() {
+                    self.apply(id, step);
+                }
             }
             let export = ui
                 .add_enabled(idle && can_export, accent_button(&format!("Export {name}…"), size))
@@ -1257,6 +1389,82 @@ impl App {
         }
     }
 
+    fn generate_panel(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            section(ui, "TEXT TO IMAGE");
+            hint(ui, "FLUX.2 Klein creates an image from your description.");
+            ui.add_space(4.0);
+            if !self.flux_ready {
+                self.flux_card(ui);
+                return;
+            }
+            let busy = self.job.is_some() || self.model_busy();
+            let options = &mut self.generate;
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut options.spec.prompt)
+                        .desired_rows(6)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("A photo of a red fox in fresh snow at sunrise, soft golden light"),
+                );
+                section(ui, "SHAPE");
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 32.0) / 5.0;
+                    ui.spacing_mut().button_padding.x = 2.0;
+                    for shape in Shape::ALL {
+                        if segment(ui, shape.label(), options.spec.shape == shape, w, 30.0).clicked() {
+                            options.spec.shape = shape;
+                        }
+                    }
+                });
+                let (w, h) = options.spec.shape.size();
+                hint(ui, &format!("{w}×{h}. Upscale it afterwards for a larger image."));
+                section(ui, "VARIATION");
+                ui.checkbox(&mut options.random_seed, "New seed every time");
+                ui.horizontal(|ui| {
+                    ui.label("Seed");
+                    ui.add_enabled(!options.random_seed, egui::DragValue::new(&mut options.spec.seed));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Images");
+                    ui.add(egui::Slider::new(&mut options.count, 1..=8));
+                });
+            });
+            ui.add_space(8.0);
+            if let Some(job) = &self.generate_job {
+                ui.add(egui::ProgressBar::new(job.progress).fill(theme::accent()).desired_height(8.0));
+                ui.add_space(4.0);
+                if ui.button("Cancel").clicked() {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                return;
+            }
+            let can_run = !busy && !self.generate.spec.prompt.trim().is_empty() && matches!(self.engine, EngineState::Ready(_));
+            let label = match self.generate.count {
+                1 => "Generate".to_string(),
+                n => format!("Generate {n} images"),
+            };
+            let size = vec2(ui.available_width(), 38.0);
+            if ui.horizontal(|ui| ui.add_enabled(can_run, accent_button(&label, size))).inner.clicked() {
+                self.start_generate();
+            }
+            if let Some(e) = &self.generate_error {
+                ui.label(RichText::new(e).color(theme::bad()).size(12.5));
+            }
+            let made = self.selected.and_then(|id| self.item(id)).and_then(|i| i.generated.as_ref()).map(|(spec, _)| spec.clone());
+            if let Some(spec) = made {
+                section(ui, "SELECTED IMAGE");
+                hint(ui, &format!("{}\nSeed {}", spec.prompt.trim(), spec.seed));
+                if ui.add_enabled(!busy, egui::Button::new("Use these settings")).on_hover_text("Copy its prompt, shape and seed").clicked() {
+                    self.generate.spec = spec;
+                    self.generate.random_seed = false;
+                }
+            }
+            hint(ui, "Images and prompts stay in memory only until you export or upscale.");
+        });
+    }
+
     fn redraw_panel(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             section(ui, "GENERATIVE REDRAW");
@@ -1267,7 +1475,7 @@ impl App {
                 return;
             }
             let mut opts = self.settings.redraw.clone();
-            let locked = self.job.is_some() || self.redraw_job.is_some();
+            let locked = self.job.is_some() || self.model_busy();
             ui.add_enabled_ui(!locked, |ui| {
                 ui.scope(|ui| {
                     section(ui, "MODE");
@@ -1321,7 +1529,7 @@ impl App {
                 return;
             }
             let key = self.selected.and_then(|id| self.redraw_key(id));
-            let can_run = key.is_some() && self.job.is_none() && !self.settings.redraw.missing_prompt() && matches!(self.engine, EngineState::Ready(_));
+            let can_run = key.is_some() && self.job.is_none() && !self.model_busy() && !self.settings.redraw.missing_prompt() && matches!(self.engine, EngineState::Ready(_));
             let size = vec2(ui.available_width(), 34.0);
             // A horizontal row centres the label in the full-width button.
             if ui.horizontal(|ui| ui.add_enabled(can_run, accent_button("Preview redraw", size))).inner.clicked()
@@ -1350,7 +1558,7 @@ impl App {
     fn flux_card(&mut self, ui: &mut egui::Ui) {
         theme::card().stroke(Stroke::new(1.0, theme::accent_dim())).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new("Set up redraw").strong().size(15.0));
+            ui.label(RichText::new("Set up the image model").strong().size(15.0));
             let gb = redraw::download_bytes() as f64 / 1e9;
             ui.label(RichText::new(format!("One-time {gb:.1} GB download into ~/.local/share/rimgup. Needs roughly 8 GB of VRAM.")).color(theme::muted()));
             if let Some((p, cancel)) = &self.flux_download {
@@ -1855,6 +2063,7 @@ impl App {
                 let id = item.id;
                 let has_out = item.status.output().is_some();
                 let has_own = item.edits.is_some();
+                let has_file = item.generated.is_none();
                 let can_paste = self.edit_clipboard.is_some();
                 resp.context_menu(|ui| {
                     if ui.add_enabled(has_out, egui::Button::new("Open result")).clicked() {
@@ -1863,7 +2072,7 @@ impl App {
                     if ui.add_enabled(has_out, egui::Button::new("Show result in folder")).clicked() {
                         action = Some((id, RowAction::ShowFolder));
                     }
-                    if ui.button("Open original").clicked() {
+                    if ui.add_enabled(has_file, egui::Button::new("Open original")).clicked() {
                         action = Some((id, RowAction::OpenInput));
                     }
                     ui.separator();
@@ -1913,7 +2122,7 @@ impl App {
         let p = ui.painter();
         p.rect(
             rect,
-            14.0,
+            theme::round(14),
             if hovering { theme::accent_dim().gamma_multiply(0.5) } else { theme::bg() },
             Stroke::new(1.5, if hovering { theme::accent() } else { theme::border() }),
             StrokeKind::Inside,
@@ -1940,7 +2149,8 @@ impl App {
         let status = item.status.clone();
         let input = item.path.clone();
         let is_gif = item.is_gif;
-        let before_label = if item.source.is_some() { "Current" } else { "Original" };
+        let before_label = if self.tab == Tab::Generate || item.has_steps() { "Current" } else { "Original" };
+        let has_file = item.generated.is_none();
 
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1984,7 +2194,7 @@ impl App {
                 (false, _) => "Edited",
             };
             let after_label = if with_ai { format!("{after_label} · AI {}×", self.settings.scale) } else { after_label.to_string() };
-            let painter = draw_compare(ui, rect, &resp, &mut self.preview.view, before, live.after.as_ref(), (before_label, &after_label), false);
+            let painter = draw_compare(ui, rect, &resp, &mut self.preview.view, before, live.after.as_ref().filter(|_| self.tab != Tab::Generate), (before_label, &after_label), false);
             if let Some(painter) = painter {
                 let mut status = Vec::new();
                 if self.redraw_job.as_ref().is_some_and(|j| Some(j.key.id) == live.target) {
@@ -2020,7 +2230,9 @@ impl App {
         }
 
         ui.horizontal(|ui| {
-            if self.live_mode {
+            if self.live_mode && self.tab == Tab::Generate {
+                // Nothing to preview: this tab shows the image as it is.
+            } else if self.live_mode {
                 let model = if is_gif { self.settings.gif_model } else { self.settings.model };
                 let ready = matches!(self.engine, EngineState::Ready(_));
                 ui.add_enabled(ready, egui::Checkbox::new(&mut self.live.with_ai, format!("Preview with AI ({})", model.label())))
@@ -2042,7 +2254,7 @@ impl App {
                 {
                     open_path(dir);
                 }
-            } else if ui.button("Open original").clicked() {
+            } else if has_file && ui.button("Open original").clicked() {
                 open_path(&input);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2093,7 +2305,7 @@ impl App {
                         && self.settings.redraw.missing_prompt()
                         && self.items.iter().any(|i| self.redraws_on_upscale(i) && matches!(i.status, Status::Pending | Status::Failed(_)));
                     let label = if needs_prompt { "Enter an edit first".to_string() } else { label };
-                    let ready = ready && !needs_prompt && self.redraw_job.is_none();
+                    let ready = ready && !needs_prompt && !self.model_busy();
                     let resp = ui.add_enabled(ready && pending > 0 && !downloading, accent_button(&label, vec2(190.0, 38.0)));
                     if resp.clicked() {
                         if missing.is_empty() {
@@ -2204,6 +2416,10 @@ impl eframe::App for App {
             ai.cancel.store(true, Ordering::Relaxed);
             workers.push(ai.worker);
         }
+        if let Some(job) = self.generate_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+            workers.push(job.worker);
+        }
         if let Some(job) = self.redraw_job.take() {
             job.cancel.store(true, Ordering::Relaxed);
             workers.push(job.worker);
@@ -2263,7 +2479,7 @@ fn row_contents(ui: &egui::Ui, rect: Rect, item: &Item) {
     if item.is_gif {
         meta.push("GIF".to_string());
     }
-    if item.source.is_some() {
+    if item.has_steps() {
         meta.push("✔ steps applied".to_string());
     }
     if item.edits.is_some() {
@@ -2272,7 +2488,7 @@ fn row_contents(ui: &egui::Ui, rect: Rect, item: &Item) {
     if let Some((w, h)) = item.dims {
         meta.push(format!("{w}×{h}"));
     }
-    meta.push(fmt_bytes(item.bytes));
+    meta.push(if item.generated.is_some() { "generated".to_string() } else { fmt_bytes(item.bytes) });
     p.with_clip_rect(name_clip).text(
         pos2(x, rect.top() + 30.0),
         egui::Align2::LEFT_TOP,
