@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 use eframe::egui::{
-    self, Align, Color32, ColorImage, CornerRadius, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    self, Align, Color32, ColorImage, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
     TextureHandle, TextureOptions, Vec2, pos2, vec2,
 };
 use image::codecs::gif::GifDecoder;
@@ -21,6 +21,7 @@ use crate::redraw::{self, Flux, Mode};
 use crate::theme;
 
 const SETTINGS_KEY: &str = "settings";
+const THEME_KEY: &str = "theme";
 const THUMB: u32 = 96;
 
 pub fn run(initial: Vec<PathBuf>) -> eframe::Result {
@@ -392,7 +393,8 @@ pub struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> App {
-        theme::apply(&cc.egui_ctx);
+        let theme = cc.storage.and_then(|s| eframe::get_value(s, THEME_KEY)).unwrap_or_default();
+        theme::apply(&cc.egui_ctx, theme);
         let settings = cc.storage.and_then(|s| eframe::get_value(s, SETTINGS_KEY)).unwrap_or_default();
         let (tx, rx) = channel();
         let tx = Tx { tx, ctx: cc.egui_ctx.clone() };
@@ -455,7 +457,7 @@ impl App {
                 Msg::Installed(Ok(e)) => {
                     spawn_gpu_probe(&e, &self.tx);
                     self.engine = EngineState::Ready(e);
-                    self.notice = Some(("Engine installed — ready to upscale.".into(), theme::GOOD));
+                    self.notice = Some(("Engine installed — ready to upscale.".into(), theme::good()));
                 }
                 Msg::Installed(Err(e)) => self.engine = EngineState::Error(e),
                 Msg::Gpus(g) => self.gpus = g,
@@ -465,7 +467,7 @@ impl App {
                 Msg::ModelInstalled(m, res) => {
                     self.model_downloads.remove(&m);
                     match res {
-                        Ok(()) => self.notice = Some((format!("{} downloaded.", m.label()), theme::GOOD)),
+                        Ok(()) => self.notice = Some((format!("{} downloaded.", m.label()), theme::good())),
                         Err(e) => self.model_error = Some(format!("{}: {e}", m.label())),
                     }
                 }
@@ -511,7 +513,7 @@ impl App {
                     match res {
                         Ok(()) => {
                             self.flux_ready = true;
-                            self.notice = Some(("Redraw model downloaded.".into(), theme::GOOD));
+                            self.notice = Some(("Redraw model downloaded.".into(), theme::good()));
                         }
                         Err(_) if cancelled => {}
                         Err(e) => self.flux_error = Some(e),
@@ -569,11 +571,11 @@ impl App {
                     let done = self.count(&job.ids, |s| matches!(s, Status::Done { .. }));
                     let secs = job.started.elapsed().as_secs_f32();
                     self.notice = Some(if cancelled {
-                        ("Cancelled.".into(), theme::WARN)
+                        ("Cancelled.".into(), theme::warn())
                     } else if failed > 0 {
-                        (format!("Finished with {failed} failed ({done} upscaled in {}).", fmt_secs(secs)), theme::WARN)
+                        (format!("Finished with {failed} failed ({done} upscaled in {}).", fmt_secs(secs)), theme::warn())
                     } else {
-                        (format!("All done — {done} upscaled in {}.", fmt_secs(secs)), theme::GOOD)
+                        (format!("All done — {done} upscaled in {}.", fmt_secs(secs)), theme::good())
                     });
                     for id in job.ids {
                         if let Some(it) = self.item_mut(id)
@@ -737,14 +739,14 @@ impl App {
             item.status = single.status;
         }
         self.notice = Some(match single.result {
-            Some(Ok(Outcome::Saved(path))) => (format!("Saved {}", path.display()), theme::GOOD),
+            Some(Ok(Outcome::Saved(path))) => (format!("Saved {}", path.display()), theme::good()),
             Some(Ok(Outcome::Image(image))) => {
                 self.set_source(id, single.step, image);
-                ("Applied. The next step builds on this image.".into(), theme::GOOD)
+                ("Applied. The next step builds on this image.".into(), theme::good())
             }
-            _ if cancelled => ("Cancelled.".into(), theme::WARN),
-            Some(Err(e)) => (e, theme::BAD),
-            None => ("Nothing was produced.".into(), theme::WARN),
+            _ if cancelled => ("Cancelled.".into(), theme::warn()),
+            Some(Err(e)) => (e, theme::bad()),
+            None => ("Nothing was produced.".into(), theme::warn()),
         });
     }
 
@@ -1139,9 +1141,9 @@ impl App {
 
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("◆").color(theme::ACCENT).size(22.0));
+            ui.label(RichText::new("◆").color(theme::accent()).size(22.0));
             ui.label(RichText::new("rimgup").size(20.0).strong());
-            ui.label(RichText::new("AI image & GIF upscaler").color(theme::MUTED));
+            ui.label(RichText::new("AI image & GIF upscaler").color(theme::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (dot, text) = match &self.engine {
                     EngineState::Ready(_) => {
@@ -1149,16 +1151,16 @@ impl App {
                             Some(id) => self.gpus.iter().find(|g| g.0 == id).map(|g| g.1.clone()),
                             None => self.gpus.first().map(|g| g.1.clone()),
                         };
-                        (theme::GOOD, gpu.unwrap_or_else(|| "Vulkan engine ready".into()))
+                        (theme::good(), gpu.unwrap_or_else(|| "Vulkan engine ready".into()))
                     }
-                    EngineState::Installing(_) => (theme::WARN, "Installing engine…".into()),
-                    EngineState::Missing => (theme::WARN, "Engine not installed".into()),
-                    EngineState::Error(_) => (theme::BAD, "Engine error".into()),
+                    EngineState::Installing(_) => (theme::warn(), "Installing engine…".into()),
+                    EngineState::Missing => (theme::warn(), "Engine not installed".into()),
+                    EngineState::Error(_) => (theme::bad(), "Engine error".into()),
                 };
                 egui::Frame::new()
-                    .fill(theme::CARD)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
-                    .corner_radius(CornerRadius::same(255))
+                    .fill(theme::card_fill())
+                    .stroke(Stroke::new(1.0, theme::border()))
+                    .corner_radius(theme::round(255))
                     .inner_margin(egui::Margin::symmetric(12, 5))
                     .show(ui, |ui| {
                         // Inherits the right-to-left layout, so the dot is added last to sit on the left.
@@ -1167,6 +1169,15 @@ impl App {
                             ui.label(RichText::new("●").color(dot).size(11.0));
                         });
                     });
+                let mut theme = theme::active();
+                egui::ComboBox::from_id_salt("theme").width(110.0).selected_text(theme.label()).show_ui(ui, |ui| {
+                    for t in theme::Theme::ALL {
+                        ui.selectable_value(&mut theme, t, t.label());
+                    }
+                });
+                if theme != theme::active() {
+                    theme::apply(ui.ctx(), theme);
+                }
             });
         });
     }
@@ -1174,7 +1185,7 @@ impl App {
     fn settings_panel(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let w = (ui.available_width() - 16.0) / 3.0;
-            for (tab, label) in [(Tab::Upscale, "⬆  Upscale"), (Tab::Redraw, "✨  Redraw"), (Tab::Adjust, "🎨  Adjust")] {
+            for (tab, label) in [(Tab::Upscale, "⬆ Upscale"), (Tab::Redraw, "✨ Redraw"), (Tab::Adjust, "🎨 Adjust")] {
                 if segment(ui, label, self.tab == tab, w, 34.0).clicked() && self.tab != tab {
                     self.tab = tab;
                     self.live_mode = tab != Tab::Upscale;
@@ -1233,7 +1244,7 @@ impl App {
         });
         if applied || steps > 0 {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("✎ Steps applied").size(12.5).color(theme::ACCENT_TEXT));
+                ui.label(RichText::new("✎ Steps applied").size(12.5).color(theme::accent_text()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add_enabled(idle, egui::Button::new("Back to original").small()).clicked() {
                         self.revert(id);
@@ -1301,7 +1312,7 @@ impl App {
 
             section(ui, "PREVIEW");
             if let Some(job) = &self.redraw_job {
-                ui.add(egui::ProgressBar::new(job.progress).fill(theme::ACCENT).desired_height(8.0));
+                ui.add(egui::ProgressBar::new(job.progress).fill(theme::accent()).desired_height(8.0));
                 ui.add_space(4.0);
                 if ui.button("Cancel redraw").clicked() {
                     job.cancel.store(true, Ordering::Relaxed);
@@ -1323,10 +1334,10 @@ impl App {
             let last = key.as_ref().and_then(|k| self.redraws.get(&k.id).filter(|(c, _)| c == k));
             match last {
                 Some((_, Ok(_))) => {
-                    ui.label(RichText::new("Shown in the preview. Apply it to build on it, or export it.").color(theme::GOOD).size(12.5));
+                    ui.label(RichText::new("Shown in the preview. Apply it to build on it, or export it.").color(theme::good()).size(12.5));
                 }
                 Some((_, Err(e))) => {
-                    ui.label(RichText::new(e).color(theme::BAD).size(12.5));
+                    ui.label(RichText::new(e).color(theme::bad()).size(12.5));
                 }
                 None if self.selected.is_some() && key.is_none() => hint(ui, "GIFs can't be redrawn."),
                 None => hint(ui, "Try it here first. Apply and Export reuse what you previewed."),
@@ -1337,13 +1348,13 @@ impl App {
 
     /// Offers the redraw model download.
     fn flux_card(&mut self, ui: &mut egui::Ui) {
-        theme::card().stroke(Stroke::new(1.0, theme::ACCENT_DIM)).show(ui, |ui| {
+        theme::card().stroke(Stroke::new(1.0, theme::accent_dim())).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Set up redraw").strong().size(15.0));
             let gb = redraw::download_bytes() as f64 / 1e9;
-            ui.label(RichText::new(format!("One-time {gb:.1} GB download into ~/.local/share/rimgup. Needs roughly 8 GB of VRAM.")).color(theme::MUTED));
+            ui.label(RichText::new(format!("One-time {gb:.1} GB download into ~/.local/share/rimgup. Needs roughly 8 GB of VRAM.")).color(theme::muted()));
             if let Some((p, cancel)) = &self.flux_download {
-                ui.add(egui::ProgressBar::new(*p).fill(theme::ACCENT).show_percentage());
+                ui.add(egui::ProgressBar::new(*p).fill(theme::accent()).show_percentage());
                 let stopping = cancel.load(Ordering::Relaxed);
                 if ui.add_enabled(!stopping, egui::Button::new("Cancel")).on_hover_text("You can resume later").clicked() {
                     cancel.store(true, Ordering::Relaxed);
@@ -1351,7 +1362,7 @@ impl App {
                 return;
             }
             if let Some(e) = &self.flux_error {
-                ui.label(RichText::new(e).color(theme::BAD));
+                ui.label(RichText::new(e).color(theme::bad()));
             }
             if ui.add(accent_button("Download", vec2(150.0, 34.0))).clicked() {
                 self.install_flux();
@@ -1438,8 +1449,8 @@ impl App {
                     if ui.button("⟳ 90°").on_hover_text("Rotate right").clicked() {
                         s.rotate = (s.rotate + 1) % 4;
                     }
-                    ui.toggle_value(&mut s.flip_h, "⇔ Flip");
-                    ui.toggle_value(&mut s.flip_v, "⇕ Flip");
+                    ui.toggle_value(&mut s.flip_h, "⇔").on_hover_text("Flip left to right");
+                    ui.toggle_value(&mut s.flip_v, "⇕").on_hover_text("Flip top to bottom");
                 });
             }) {
                 (s.rotate, s.flip_h, s.flip_v) = (0, false, false);
@@ -1570,8 +1581,8 @@ impl App {
                         let sel = self.editing_gif_model == gif;
                         let btn = egui::Button::new(RichText::new(label).strong())
                             .min_size(vec2(w, 30.0))
-                            .fill(if sel { theme::CARD_HOVER } else { theme::PANEL })
-                            .stroke(Stroke::new(1.0, if sel { theme::ACCENT } else { theme::BORDER }));
+                            .fill(if sel { theme::card_hover() } else { theme::panel() })
+                            .stroke(Stroke::new(1.0, if sel { theme::accent() } else { theme::border() }));
                         if ui.add(btn).clicked() {
                             self.editing_gif_model = gif;
                         }
@@ -1591,9 +1602,9 @@ impl App {
                     let installed = self.has_model(model);
                     let downloading = self.model_downloads.get(&model).copied();
                     let frame = egui::Frame::new()
-                        .fill(if selected { theme::ACCENT_DIM } else { theme::CARD })
-                        .stroke(Stroke::new(1.0, if selected { theme::ACCENT } else { theme::BORDER }))
-                        .corner_radius(CornerRadius::same(9))
+                        .fill(if selected { theme::accent_dim() } else { theme::card_fill() })
+                        .stroke(Stroke::new(1.0, if selected { theme::accent() } else { theme::border() }))
+                        .corner_radius(theme::round(9))
                         .inner_margin(egui::Margin::symmetric(11, 7));
                     let resp = frame
                         .show(ui, |ui| {
@@ -1602,14 +1613,14 @@ impl App {
                                 ui.label(RichText::new(model.label()).strong());
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if let Some(p) = downloading {
-                                        ui.label(RichText::new(format!("{:.0}%", p * 100.0)).size(11.5).color(theme::ACCENT));
+                                        ui.label(RichText::new(format!("{:.0}%", p * 100.0)).size(11.5).color(theme::accent()));
                                         ui.add(egui::Spinner::new().size(12.0));
                                     } else if !installed && let Some(extra) = model.extra() {
-                                        ui.label(RichText::new(format!("⬇ {} MB", extra.size_mb)).size(11.5).color(theme::MUTED));
+                                        ui.label(RichText::new(format!("⬇ {} MB", extra.size_mb)).size(11.5).color(theme::muted()));
                                     }
                                 });
                             });
-                            ui.label(RichText::new(model.description()).color(theme::MUTED).size(12.0));
+                            ui.label(RichText::new(model.description()).color(theme::muted()).size(12.0).line_height(theme::line_height(12.0)));
                         })
                         .response
                         .interact(Sense::click())
@@ -1626,7 +1637,7 @@ impl App {
                     }
                 }
                 if let Some(e) = &self.model_error {
-                    ui.label(RichText::new(e).color(theme::BAD).size(12.0));
+                    ui.label(RichText::new(e).color(theme::bad()).size(12.0));
                 }
                 hint(ui, "Extra models are from the Upscayl project; Remacri and UltraSharp are licensed for non-commercial use.");
 
@@ -1635,10 +1646,10 @@ impl App {
                     let w = (ui.available_width() - 16.0) / 3.0;
                     for s in [2, 3, 4] {
                         let sel = self.settings.scale == s;
-                        let btn = egui::Button::new(RichText::new(format!("{s}×")).strong().size(15.0))
+                        let btn = egui::Button::new(RichText::new(format!("{s}×")).strong().size(15.0).color(if sel { theme::on_accent() } else { theme::text() }))
                             .min_size(vec2(w, 36.0))
-                            .fill(if sel { theme::ACCENT } else { theme::CARD })
-                            .stroke(Stroke::new(1.0, if sel { theme::ACCENT } else { theme::BORDER }));
+                            .fill(if sel { theme::accent() } else { theme::card_fill() })
+                            .stroke(Stroke::new(1.0, if sel { theme::accent() } else { theme::border() }));
                         if ui.add(btn).clicked() {
                             self.settings.scale = s;
                         }
@@ -1753,7 +1764,7 @@ impl App {
             EngineState::Installing(p) => Some(Ok(*p)),
             EngineState::Error(e) => Some(Err(e.clone())),
         };
-        theme::card().stroke(Stroke::new(1.0, theme::ACCENT_DIM)).show(ui, |ui| {
+        theme::card().stroke(Stroke::new(1.0, theme::accent_dim())).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(RichText::new("Set up the upscaling engine").strong().size(15.0));
             ui.label(
@@ -1761,15 +1772,15 @@ impl App {
                     "rimgup uses Real-ESRGAN (ncnn-vulkan), which runs on your GPU through Vulkan. \
                      It is a one-time ~47 MB download into ~/.local/share/rimgup.",
                 )
-                .color(theme::MUTED),
+                .color(theme::muted()),
             );
             match state {
                 Some(Ok(p)) => {
-                    ui.add(egui::ProgressBar::new(p).fill(theme::ACCENT).show_percentage().desired_height(8.0));
+                    ui.add(egui::ProgressBar::new(p).fill(theme::accent()).show_percentage().desired_height(8.0));
                 }
                 other => {
                     if let Some(Err(e)) = other {
-                        ui.label(RichText::new(e).color(theme::BAD));
+                        ui.label(RichText::new(e).color(theme::bad()));
                     }
                     if ui.add(accent_button("Download engine", vec2(170.0, 34.0))).clicked() {
                         self.install_engine();
@@ -1798,12 +1809,12 @@ impl App {
                     self.remove(|_| false);
                 }
                 let finished = self.items.iter().any(|i| i.status.output().is_some());
-                if ui.add_enabled(finished, egui::Button::new("Remove finished")).clicked() {
+                if ui.add_enabled(finished, egui::Button::new("Clear done")).on_hover_text("Remove finished images from the queue").clicked() {
                     self.remove(|i| i.status.output().is_none());
                 }
                 if self.scanning > 0 {
                     ui.add(egui::Spinner::new());
-                    ui.label(RichText::new("Scanning…").color(theme::MUTED));
+                    ui.label(RichText::new("Scanning…").color(theme::muted()));
                 }
             });
         });
@@ -1825,14 +1836,14 @@ impl App {
                 let selected = self.selected == Some(item.id);
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h - 6.0), Sense::click());
                 let fill = if selected {
-                    theme::ACCENT_DIM
+                    theme::accent_dim()
                 } else if resp.hovered() {
-                    theme::CARD_HOVER
+                    theme::card_hover()
                 } else {
-                    theme::CARD
+                    theme::card_fill()
                 };
                 let p = ui.painter();
-                p.rect(rect, 9.0, fill, Stroke::new(1.0, if selected { theme::ACCENT } else { theme::BORDER }), StrokeKind::Inside);
+                p.rect(rect, theme::round(9), fill, Stroke::new(1.0, if selected { theme::accent() } else { theme::border() }), StrokeKind::Inside);
                 row_contents(ui, rect, item);
                 if resp.clicked() {
                     clicked = Some(item.id);
@@ -1903,25 +1914,25 @@ impl App {
         p.rect(
             rect,
             14.0,
-            if hovering { theme::ACCENT_DIM.gamma_multiply(0.5) } else { theme::BG },
-            Stroke::new(1.5, if hovering { theme::ACCENT } else { theme::BORDER }),
+            if hovering { theme::accent_dim().gamma_multiply(0.5) } else { theme::bg() },
+            Stroke::new(1.5, if hovering { theme::accent() } else { theme::border() }),
             StrokeKind::Inside,
         );
         let c = rect.center();
-        p.text(c - vec2(0.0, 34.0), egui::Align2::CENTER_CENTER, "⇪", egui::FontId::proportional(40.0), theme::ACCENT);
-        p.text(c + vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, "Drop images, GIFs or folders here", egui::FontId::proportional(18.0), theme::TEXT);
+        p.text(c - vec2(0.0, 34.0), egui::Align2::CENTER_CENTER, "⇪", egui::FontId::proportional(40.0), theme::accent());
+        p.text(c + vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, "Drop images, GIFs or folders here", egui::FontId::proportional(18.0), theme::text());
         p.text(
             c + vec2(0.0, 40.0),
             egui::Align2::CENTER_CENTER,
             "JPG · PNG · WebP · GIF · BMP · TIFF",
             egui::FontId::proportional(13.0),
-            theme::MUTED,
+            theme::muted(),
         );
     }
 
     fn preview_panel(&mut self, ui: &mut egui::Ui) {
         let Some(item) = self.preview.id.and_then(|id| self.item(id)) else {
-            ui.centered_and_justified(|ui| ui.label(RichText::new("Select an image to preview").color(theme::MUTED)));
+            ui.centered_and_justified(|ui| ui.label(RichText::new("Select an image to preview").color(theme::muted())));
             return;
         };
         let name = item.name.clone();
@@ -1953,12 +1964,12 @@ impl App {
         if self.live_mode && is_gif {
             info.push_str("  ·  editing shows the first frame");
         }
-        ui.label(RichText::new(info).color(theme::MUTED));
+        ui.label(RichText::new(info).color(theme::muted()));
 
         let bottom_h = 44.0;
         let avail = ui.available_size() - vec2(0.0, bottom_h);
         let (rect, resp) = ui.allocate_exact_size(avail.max(vec2(10.0, 10.0)), Sense::click_and_drag());
-        ui.painter().rect_filled(rect, 10.0, theme::BG);
+        ui.painter().rect_filled(rect, theme::round(10), theme::bg());
         if self.live_mode {
             let live = &self.live;
             let before = match &live.source {
@@ -2040,9 +2051,14 @@ impl App {
                     if ui.small_button("Reset zoom").clicked() {
                         *view = View { split: view.split, ..View::default() };
                     }
-                    ui.label(RichText::new(format!("{:.0}%", view.zoom * 100.0)).color(theme::MUTED));
+                    ui.label(RichText::new(format!("{:.0}%", view.zoom * 100.0)).color(theme::muted()));
                 } else {
-                    ui.label(RichText::new("Scroll to zoom · drag to pan").color(theme::MUTED).size(12.0));
+                    // Only when it fits next to the other controls.
+                    let text = "Scroll to zoom · drag to pan";
+                    let width = ui.painter().layout_no_wrap(text.into(), egui::FontId::proportional(12.0), theme::muted()).size().x;
+                    if width < ui.available_width() {
+                        ui.label(RichText::new(text).color(theme::muted()).size(12.0));
+                    }
                 }
             });
         });
@@ -2057,8 +2073,8 @@ impl App {
                 if self.job.is_some() {
                     let btn = egui::Button::new(RichText::new("Cancel").strong())
                         .min_size(vec2(130.0, 38.0))
-                        .fill(theme::BAD.gamma_multiply(0.35))
-                        .stroke(Stroke::new(1.0, theme::BAD));
+                        .fill(theme::bad().gamma_multiply(0.35))
+                        .stroke(Stroke::new(1.0, theme::bad()));
                     if ui.add(btn).clicked()
                         && let Some(job) = &self.job
                     {
@@ -2104,7 +2120,7 @@ impl App {
                             String::new()
                         };
                         ui.label(format!("{done} / {} processed · {}{eta}", job.ids.len(), fmt_secs(elapsed)));
-                        ui.add(egui::ProgressBar::new(progress).fill(theme::ACCENT).desired_height(8.0).desired_width(ui.available_width()));
+                        ui.add(egui::ProgressBar::new(progress).fill(theme::accent()).desired_height(8.0).desired_width(ui.available_width()));
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
                     } else if let Some((text, color)) = &self.notice {
                         ui.add_space(8.0);
@@ -2113,7 +2129,7 @@ impl App {
                         ui.add_space(8.0);
                         let total = self.items.len();
                         let done = self.items.iter().filter(|i| i.status.output().is_some()).count();
-                        ui.label(RichText::new(format!("{total} in queue · {done} done · {pending} to go")).color(theme::MUTED));
+                        ui.label(RichText::new(format!("{total} in queue · {done} done · {pending} to go")).color(theme::muted()));
                     }
                 });
             });
@@ -2140,12 +2156,12 @@ impl eframe::App for App {
         self.sync_preview();
         self.sync_live();
 
-        let pad = |x: i8, y: i8| egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(x, y));
+        let pad = |x: i8, y: i8| egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin::symmetric(x, y));
         egui::Panel::top("header")
-            .frame(pad(16, 10).stroke(Stroke::new(1.0, theme::BORDER)))
+            .frame(pad(16, 10).stroke(Stroke::new(1.0, theme::border())))
             .show(ui, |ui| self.header(ui));
         egui::Panel::bottom("status")
-            .frame(pad(16, 8).stroke(Stroke::new(1.0, theme::BORDER)))
+            .frame(pad(16, 8).stroke(Stroke::new(1.0, theme::border())))
             .show(ui, |ui| self.bottom_bar(ui));
         egui::Panel::left("settings")
             .resizable(true)
@@ -2166,12 +2182,13 @@ impl eframe::App for App {
             .frame(pad(14, 12))
             .show(ui, |ui| self.preview_panel(ui));
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::same(14)))
+            .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin::same(14)))
             .show(ui, |ui| self.queue_panel(ui));
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+        eframe::set_value(storage, THEME_KEY, &theme::active());
     }
 
     /// Stops the engine and waits for the worker so the GPU, VRAM and temp files are released
@@ -2224,7 +2241,7 @@ enum RowAction {
 fn row_contents(ui: &egui::Ui, rect: Rect, item: &Item) {
     let p = ui.painter();
     let thumb_rect = Rect::from_min_size(rect.min + vec2(6.0, 6.0), Vec2::splat(rect.height() - 12.0));
-    p.rect_filled(thumb_rect, 6.0, theme::BG);
+    p.rect_filled(thumb_rect, theme::round(6), theme::bg());
     if let Some(t) = &item.thumb {
         let [w, h] = t.size();
         let s = thumb_rect.size() / (w.max(h) as f32);
@@ -2240,7 +2257,7 @@ fn row_contents(ui: &egui::Ui, rect: Rect, item: &Item) {
         egui::Align2::LEFT_TOP,
         &item.name,
         egui::FontId::proportional(14.0),
-        theme::TEXT,
+        theme::text(),
     );
     let mut meta = Vec::new();
     if item.is_gif {
@@ -2261,23 +2278,23 @@ fn row_contents(ui: &egui::Ui, rect: Rect, item: &Item) {
         egui::Align2::LEFT_TOP,
         meta.join("  ·  "),
         egui::FontId::proportional(12.0),
-        theme::MUTED,
+        theme::muted(),
     );
 
     let status_rect = Rect::from_min_max(pos2(rect.right() - right_w, rect.top()), pos2(rect.right() - 12.0, rect.bottom()));
     let (text, color) = match &item.status {
-        Status::Pending => ("Ready".to_string(), theme::MUTED),
-        Status::Queued => ("Queued".to_string(), theme::MUTED),
+        Status::Pending => ("Ready".to_string(), theme::muted()),
+        Status::Queued => ("Queued".to_string(), theme::muted()),
         Status::Running(f) => {
             let bar = Rect::from_min_max(pos2(status_rect.left(), status_rect.center().y + 6.0), pos2(status_rect.right(), status_rect.center().y + 11.0));
-            p.rect_filled(bar, 3.0, theme::BORDER);
-            p.rect_filled(Rect::from_min_max(bar.min, pos2(bar.left() + bar.width() * f.max(0.02), bar.bottom())), 3.0, theme::ACCENT);
+            p.rect_filled(bar, theme::round(3), theme::border());
+            p.rect_filled(Rect::from_min_max(bar.min, pos2(bar.left() + bar.width() * f.max(0.02), bar.bottom())), theme::round(3), theme::accent());
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-            (format!("Upscaling {:.0}%", f * 100.0), theme::ACCENT)
+            (format!("Upscaling {:.0}%", f * 100.0), theme::accent())
         }
-        Status::Done { size, secs, .. } => (format!("✔ {}×{} · {}", size.0, size.1, fmt_secs(*secs)), theme::GOOD),
-        Status::Skipped(_) => ("Already done".to_string(), theme::MUTED),
-        Status::Failed(_) => ("✖ Failed".to_string(), theme::BAD),
+        Status::Done { size, secs, .. } => (format!("✔ {}×{} · {}", size.0, size.1, fmt_secs(*secs)), theme::good()),
+        Status::Skipped(_) => ("Already done".to_string(), theme::muted()),
+        Status::Failed(_) => ("✖ Failed".to_string(), theme::bad()),
     };
     let y = if matches!(item.status, Status::Running(_)) { status_rect.center().y - 6.0 } else { status_rect.center().y };
     p.text(pos2(status_rect.right(), y), egui::Align2::RIGHT_CENTER, text, egui::FontId::proportional(12.5), color);
@@ -2285,19 +2302,19 @@ fn row_contents(ui: &egui::Ui, rect: Rect, item: &Item) {
 
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(10.0);
-    ui.label(RichText::new(title).size(12.0).strong().color(theme::MUTED));
+    ui.label(RichText::new(title).size(12.0).strong().color(theme::muted()));
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).size(12.5).color(theme::MUTED));
+    ui.label(RichText::new(text).size(12.5).line_height(theme::line_height(12.5)).color(theme::muted()));
 }
 
 /// A button in a segmented control.
 fn segment(ui: &mut egui::Ui, text: &str, selected: bool, w: f32, h: f32) -> egui::Response {
     let btn = egui::Button::new(RichText::new(text).strong())
         .min_size(vec2(w, h))
-        .fill(if selected { theme::CARD_HOVER } else { theme::PANEL })
-        .stroke(Stroke::new(1.0, if selected { theme::ACCENT } else { theme::BORDER }));
+        .fill(if selected { theme::card_hover() } else { theme::panel() })
+        .stroke(Stroke::new(1.0, if selected { theme::accent() } else { theme::border() }));
     ui.add(btn)
 }
 
@@ -2312,7 +2329,7 @@ fn tool_section(ui: &mut egui::Ui, title: &str, modified: bool, body: impl FnOnc
             .show_header(ui, |ui| {
                 ui.label(RichText::new(title).strong());
                 if modified {
-                    ui.label(RichText::new("●").color(theme::ACCENT).size(10.0));
+                    ui.label(RichText::new("●").color(theme::accent()).size(10.0));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add_enabled(modified, egui::Button::new(RichText::new("Reset").size(12.0)).small()).clicked() {
@@ -2331,9 +2348,9 @@ fn tool_section(ui: &mut egui::Ui, title: &str, modified: bool, body: impl FnOnc
 /// A labelled slider; double-clicking the label restores `default`.
 fn slider(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, default: f32, decimals: usize, suffix: &str) {
     ui.horizontal(|ui| {
-        let mut text = RichText::new(label).size(13.5).color(theme::TEXT);
+        let mut text = RichText::new(label).size(13.5).color(theme::text());
         if *v != default {
-            text = text.color(theme::ACCENT_TEXT).strong();
+            text = text.color(theme::accent_text()).strong();
         }
         let label_w = (ui.available_width() * 0.32).clamp(90.0, 170.0);
         let resp = ui
@@ -2349,7 +2366,7 @@ fn slider(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInc
 
 fn channel_color(c: Channel) -> Color32 {
     match c {
-        Channel::Rgb => theme::TEXT,
+        Channel::Rgb => theme::text(),
         Channel::R => Color32::from_rgb(0xf8, 0x71, 0x71),
         Channel::G => Color32::from_rgb(0x4a, 0xde, 0x80),
         Channel::B => Color32::from_rgb(0x60, 0xa5, 0xfa),
@@ -2361,7 +2378,7 @@ fn curve_editor(ui: &mut egui::Ui, points: &mut Vec<[f32; 2]>, hist: Option<&[u3
     let side = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click_and_drag());
     let p = ui.painter_at(rect.expand(6.0));
-    p.rect(rect, 6.0, theme::BG, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+    p.rect(rect, theme::round(6), theme::bg(), Stroke::new(1.0, theme::border()), StrokeKind::Inside);
     let to_screen = |q: [f32; 2]| pos2(rect.left() + q[0] * rect.width(), rect.bottom() - q[1] * rect.height());
     let from_screen = |s: Pos2| [((s.x - rect.left()) / rect.width()).clamp(0.0, 1.0), ((rect.bottom() - s.y) / rect.height()).clamp(0.0, 1.0)];
 
@@ -2378,11 +2395,11 @@ fn curve_editor(ui: &mut egui::Ui, points: &mut Vec<[f32; 2]>, hist: Option<&[u3
     }
     for i in 1..4 {
         let f = i as f32 / 4.0;
-        let grid = Stroke::new(1.0, theme::BORDER.gamma_multiply(0.7));
+        let grid = Stroke::new(1.0, theme::border().gamma_multiply(0.7));
         p.line_segment([pos2(rect.left() + f * rect.width(), rect.top()), pos2(rect.left() + f * rect.width(), rect.bottom())], grid);
         p.line_segment([pos2(rect.left(), rect.top() + f * rect.height()), pos2(rect.right(), rect.top() + f * rect.height())], grid);
     }
-    p.line_segment([rect.left_bottom(), rect.right_top()], Stroke::new(1.0, theme::MUTED.gamma_multiply(0.35)));
+    p.line_segment([rect.left_bottom(), rect.right_top()], Stroke::new(1.0, theme::muted().gamma_multiply(0.35)));
 
     // Interaction.
     let hit = |pos: Pos2, pts: &[[f32; 2]]| {
@@ -2427,21 +2444,21 @@ fn curve_editor(ui: &mut egui::Ui, points: &mut Vec<[f32; 2]>, hist: Option<&[u3
     let hovered = resp.hover_pos().and_then(|pos| hit(pos, points));
     for (i, q) in points.iter().enumerate() {
         let active = *drag == Some(i) || hovered == Some(i);
-        p.circle(to_screen(*q), if active { 6.0 } else { 4.5 }, if active { theme::ACCENT } else { theme::BG }, Stroke::new(1.5, color));
+        p.circle(to_screen(*q), if active { 6.0 } else { 4.5 }, if active { theme::accent() } else { theme::bg() }, Stroke::new(1.5, color));
     }
     if let Some(i) = drag.or(hovered)
         && let Some(q) = points.get(i)
     {
-        p.text(rect.left_top() + vec2(8.0, 6.0), egui::Align2::LEFT_TOP, format!("{:.0} → {:.0}", q[0] * 255.0, q[1] * 255.0), egui::FontId::proportional(12.0), theme::MUTED);
+        p.text(rect.left_top() + vec2(8.0, 6.0), egui::Align2::LEFT_TOP, format!("{:.0} → {:.0}", q[0] * 255.0, q[1] * 255.0), egui::FontId::proportional(12.0), theme::muted());
     }
 }
 
 fn accent_button(text: &str, size: Vec2) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text).strong().color(Color32::WHITE))
+    egui::Button::new(RichText::new(text).strong().color(theme::on_accent()))
         .min_size(size)
-        .fill(theme::ACCENT)
+        .fill(theme::accent())
         .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(9))
+        .corner_radius(theme::round(9))
 }
 
 fn chip(painter: &egui::Painter, anchor: Pos2, text: &str, right: bool) {
@@ -2449,7 +2466,7 @@ fn chip(painter: &egui::Painter, anchor: Pos2, text: &str, right: bool) {
     let size = galley.size() + vec2(16.0, 8.0);
     let min = if right { anchor - vec2(size.x, 0.0) } else { anchor };
     let r = Rect::from_min_size(min, size);
-    painter.rect_filled(r, 255.0, Color32::from_black_alpha(170));
+    painter.rect_filled(r, theme::round(255), Color32::from_black_alpha(170));
     painter.galley(r.min + vec2(8.0, 4.0), galley, Color32::WHITE);
 }
 
@@ -2539,8 +2556,8 @@ fn draw_compare(
             painter.with_clip_rect(right.intersect(area)).image(after.current(&ctx).id(), img, uv, Color32::WHITE);
             painter.line_segment([pos2(split_x, img.top()), pos2(split_x, img.bottom())], Stroke::new(2.0, Color32::WHITE));
             let knob = pos2(split_x, img.center().y);
-            painter.circle(knob, 13.0, theme::ACCENT, Stroke::new(2.0, Color32::WHITE));
-            painter.text(knob, egui::Align2::CENTER_CENTER, "⇔", egui::FontId::proportional(14.0), Color32::WHITE);
+            painter.circle(knob, 13.0, theme::accent(), Stroke::new(2.0, Color32::WHITE));
+            painter.text(knob, egui::Align2::CENTER_CENTER, "⇔", egui::FontId::proportional(14.0), theme::on_accent());
             chip(&painter, img.left_top() + vec2(8.0, 8.0), labels.0, false);
             chip(&painter, pos2(img.right() - 8.0, img.top() + 8.0), labels.1, true);
             if resp.hovered() && resp.hover_pos().is_some_and(|p| (p.x - split_x).abs() < 14.0) {
@@ -2556,7 +2573,7 @@ fn spinner_at(ui: &mut egui::Ui, rect: Rect) {
 }
 
 fn error_at(ui: &egui::Ui, rect: Rect, e: &str) {
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(13.0), theme::BAD);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(13.0), theme::bad());
 }
 
 fn spawn_gpu_probe(engine: &Engine, tx: &Tx) {
