@@ -14,7 +14,7 @@ use eframe::egui::{
 use image::codecs::gif::GifDecoder;
 use image::{AnimationDecoder, RgbaImage};
 
-use crate::adjust::{self, Channel, Edits, Stage};
+use crate::adjust::{self, Channel, ColorTone, Edits, Stage, Style};
 use crate::engine::{Engine, Model};
 use crate::pipeline::{self, AnimFormat, Event, IMAGE_EXTS, OutFormat, Settings, Smoothing, Step, WorkItem};
 use crate::redraw::{self, Flux, Generate, Mode, Shape};
@@ -187,6 +187,53 @@ impl Item {
 
     fn mark_saved(&mut self) {
         self.saved = self.source.as_ref().map(Arc::downgrade).unwrap_or_default();
+    }
+}
+
+/// Thumbnails of the selected image in every style and colour tone.
+#[derive(Default)]
+struct Looks {
+    /// The image they were made from; `None` for the sample shown while nothing is selected.
+    source: Option<std::sync::Weak<RgbaImage>>,
+    styles: Vec<TextureHandle>,
+    tones: Vec<TextureHandle>,
+}
+
+impl Looks {
+    const SIZE: (u32, u32) = (144, 96);
+
+    fn update(&mut self, ctx: &egui::Context, image: Option<&Arc<RgbaImage>>) {
+        let current = match (&self.source, image) {
+            (Some(old), Some(new)) => std::ptr::eq(old.as_ptr(), Arc::as_ptr(new)),
+            (None, None) => true,
+            _ => false,
+        };
+        if current && !self.styles.is_empty() {
+            return;
+        }
+        let (tw, th) = Self::SIZE;
+        let small = match image {
+            Some(img) => {
+                // The largest centred area with the thumbnail's shape.
+                let (w, h) = img.dimensions();
+                let cw = w.min((h * tw).div_ceil(th)).max(1);
+                let ch = h.min((w * th).div_ceil(tw)).max(1);
+                let crop = image::imageops::crop_imm(&**img, (w - cw) / 2, (h - ch) / 2, cw, ch);
+                image::imageops::thumbnail(&*crop, tw, th)
+            }
+            None => RgbaImage::from_fn(tw, th, |x, y| {
+                let c = egui::ecolor::Hsva::new(x as f32 / tw as f32, 0.65, 1.0 - 0.8 * y as f32 / th as f32, 1.0).to_srgb();
+                image::Rgba([c[0], c[1], c[2], 255])
+            }),
+        };
+        let render = |name: &str, stage: Stage| {
+            let out = stage.apply(small.clone(), 1.0);
+            let image = ColorImage::from_rgba_unmultiplied([tw as usize, th as usize], out.as_raw());
+            ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
+        };
+        self.styles = Style::ALL.iter().map(|s| render(s.label(), s.applied_to(&Stage::default()))).collect();
+        self.tones = ColorTone::ALL.iter().map(|&tone| render(tone.label(), Stage { tone, ..Stage::default() })).collect();
+        self.source = image.map(Arc::downgrade);
     }
 }
 
@@ -457,8 +504,9 @@ pub struct App {
     generate_job: Option<GenerateJob>,
     generate_error: Option<String>,
     discard: Option<Discard>,
-    /// The user agreed to close without saving.
-    close_confirmed: bool,
+    looks: Looks,
+    /// Close without asking about unsaved images: the user agreed, or a signal told us to quit.
+    close_confirmed: Arc<AtomicBool>,
     /// Finished redraws by item, reused by exports. In memory only.
     redraws: HashMap<usize, (RedrawKey, Result<Arc<RgbaImage>, String>)>,
     notice: Option<(String, Color32)>,
@@ -484,7 +532,10 @@ impl App {
         std::thread::spawn(pipeline::cleanup_stale_workdirs);
         // Close gracefully on Ctrl+C / SIGTERM so `on_exit` stops the engine and cleans up.
         let ctx = cc.egui_ctx.clone();
+        let close_confirmed = Arc::new(AtomicBool::new(false));
+        let quit = close_confirmed.clone();
         crate::on_terminate(move || {
+            quit.store(true, Ordering::Relaxed);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             ctx.request_repaint();
         });
@@ -523,7 +574,8 @@ impl App {
             generate_job: None,
             generate_error: None,
             discard: None,
-            close_confirmed: false,
+            looks: Looks::default(),
+            close_confirmed,
             redraws: HashMap::new(),
             notice: None,
             scanning: 0,
@@ -756,7 +808,7 @@ impl App {
 
     /// Holds back closing the window while there are unsaved images, and asks about discarding them.
     fn confirm_discard(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed && self.items.iter().any(Item::unsaved) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed.load(Ordering::Relaxed) && self.items.iter().any(Item::unsaved) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.discard = Some(Discard::Close);
         }
@@ -796,7 +848,7 @@ impl App {
             match self.discard.take() {
                 Some(Discard::Remove(ids)) => self.remove_ids(ids),
                 Some(Discard::Close) => {
-                    self.close_confirmed = true;
+                    self.close_confirmed.store(true, Ordering::Relaxed);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 None => {}
@@ -1469,7 +1521,7 @@ impl App {
         });
         if applied || steps > 0 {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("✎ Steps applied").size(12.5).color(theme::accent_text()));
+                ui.label(RichText::new("✎ Applied").size(12.5).color(theme::accent_text()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add_enabled(idle, egui::Button::new("Back to original").small()).clicked() {
                         self.revert(id);
@@ -1739,8 +1791,38 @@ impl App {
                 None
             }
             .or_else(|| self.live.source().map(|s| s.image.clone()));
+            let looks_source = self.live.source().filter(|_| sel.is_some()).map(|s| s.image.clone());
+            // While another image loads, the previous thumbnails stay.
+            if looks_source.is_some() || sel.is_none() || self.looks.styles.is_empty() {
+                self.looks.update(ui.ctx(), looks_source.as_ref());
+            }
             let s = if post { &mut edits.post } else { &mut edits.pre };
             let d = Stage::default();
+
+            let plain = Style::Original.applied_to(s);
+            if tool_section(ui, "Styles", *s != plain, |ui| {
+                let active = Style::ALL.iter().position(|style| style.applied_to(s) == *s);
+                let names = Style::ALL.map(|style| (style.label(), ""));
+                if let Some(i) = look_grid(ui, &names, &self.looks.styles, active) {
+                    *s = Style::ALL[i].applied_to(s);
+                }
+                hint(ui, "A style sets the colour, tone, curve and detail controls below. Fine-tune them afterwards.");
+            }) {
+                *s = plain;
+            }
+
+            if tool_section(ui, "Colour tone", s.tone != ColorTone::None, |ui| {
+                let active = ColorTone::ALL.iter().position(|t| *t == s.tone);
+                let names = ColorTone::ALL.map(|t| (t.label(), t.description()));
+                if let Some(i) = look_grid(ui, &names, &self.looks.tones, active) {
+                    s.tone = ColorTone::ALL[i];
+                }
+                ui.add_enabled_ui(s.tone != ColorTone::None, |ui| {
+                    slider(ui, "Strength", &mut s.tone_amount, 0.0..=100.0, d.tone_amount, 0, "%");
+                });
+            }) {
+                (s.tone, s.tone_amount) = (d.tone, d.tone_amount);
+            }
 
             if !post && tool_section(ui, "Transform", s.has_transform(), |ui| {
                 ui.horizontal(|ui| {
@@ -2575,7 +2657,7 @@ fn row_contents(ui: &egui::Ui, rect: Rect, item: &Item) {
         meta.push("GIF".to_string());
     }
     if item.has_steps() {
-        meta.push("✔ steps applied".to_string());
+        meta.push("✔ applied".to_string());
     }
     if item.edits.is_some() {
         meta.push("✎ own edits".to_string());
@@ -2673,6 +2755,46 @@ fn slider(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInc
         ui.spacing_mut().slider_width = (ui.available_width() - 74.0).max(40.0);
         ui.add(egui::Slider::new(v, range).fixed_decimals(decimals).suffix(suffix));
     });
+}
+
+/// A grid of labelled thumbnails. Returns the index of the one that was clicked.
+fn look_grid(ui: &mut egui::Ui, names: &[(&str, &str)], thumbs: &[TextureHandle], active: Option<usize>) -> Option<usize> {
+    const GAP: f32 = 6.0;
+    let width = ui.available_width();
+    let cols = (((width + GAP) / (74.0 + GAP)) as usize).clamp(2, 6);
+    let w = ((width - GAP * (cols - 1) as f32) / cols as f32).floor();
+    let size = vec2(w, (w * 2.0 / 3.0).round() + 20.0);
+    let mut clicked = None;
+    ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+    for (row, chunk) in names.chunks(cols).enumerate() {
+        ui.horizontal(|ui| {
+            for (col, (name, description)) in chunk.iter().enumerate() {
+                let i = row * cols + col;
+                let selected = active == Some(i);
+                let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
+                if !description.is_empty() {
+                    resp = resp.on_hover_text(*description);
+                }
+                let enabled = ui.is_enabled();
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, *name));
+                if resp.clicked() {
+                    clicked = Some(i);
+                }
+                let painter = ui.painter();
+                let fill = if selected || resp.hovered() { theme::card_hover() } else { theme::panel() };
+                let stroke = if selected { Stroke::new(2.0, theme::accent()) } else { Stroke::new(1.0, theme::border()) };
+                painter.rect(rect, theme::round(5), fill, stroke, egui::StrokeKind::Inside);
+                let image = Rect::from_min_max(rect.min + vec2(3.0, 3.0), pos2(rect.right() - 3.0, rect.bottom() - 20.0));
+                if let Some(t) = thumbs.get(i) {
+                    painter.image(t.id(), image, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                let color = if selected { theme::accent_text() } else { theme::text() };
+                let at = pos2(rect.center().x, rect.bottom() - 10.0);
+                painter.with_clip_rect(rect).text(at, egui::Align2::CENTER_CENTER, name, egui::FontId::proportional(11.5), color);
+            }
+        });
+    }
+    clicked
 }
 
 fn channel_color(c: Channel) -> Color32 {

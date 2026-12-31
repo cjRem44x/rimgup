@@ -69,6 +69,203 @@ pub fn is_identity_curve(p: &[[f32; 2]]) -> bool {
     p.iter().all(|q| (q[0] - q[1]).abs() < 1e-4)
 }
 
+/// A colour filter applied after every other tone and colour setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorTone {
+    #[default]
+    None,
+    Monochrome,
+    Inverted,
+    Warm,
+    Cool,
+    Vintage,
+    Sepia,
+    Faded,
+    TealOrange,
+    Cyanotype,
+    Duotone,
+    Phosphor,
+}
+
+impl ColorTone {
+    pub const ALL: [ColorTone; 12] = [
+        ColorTone::None,
+        ColorTone::Monochrome,
+        ColorTone::Inverted,
+        ColorTone::Warm,
+        ColorTone::Cool,
+        ColorTone::Vintage,
+        ColorTone::Sepia,
+        ColorTone::Faded,
+        ColorTone::TealOrange,
+        ColorTone::Cyanotype,
+        ColorTone::Duotone,
+        ColorTone::Phosphor,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColorTone::None => "None",
+            ColorTone::Monochrome => "Mono",
+            ColorTone::Inverted => "Inverted",
+            ColorTone::Warm => "Warm",
+            ColorTone::Cool => "Cool",
+            ColorTone::Vintage => "Vintage",
+            ColorTone::Sepia => "Sepia",
+            ColorTone::Faded => "Faded",
+            ColorTone::TealOrange => "Teal+Orange",
+            ColorTone::Cyanotype => "Cyanotype",
+            ColorTone::Duotone => "Duotone",
+            ColorTone::Phosphor => "Phosphor",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            ColorTone::None => "No colour filter",
+            ColorTone::Monochrome => "Monochrome: black and white",
+            ColorTone::Inverted => "Negative: every colour reversed",
+            ColorTone::Warm => "Golden, sunlit colours",
+            ColorTone::Cool => "Blue, wintry colours",
+            ColorTone::Vintage => "Muted colours, soft blacks and cream whites",
+            ColorTone::Sepia => "Brown, like an old photograph",
+            ColorTone::Faded => "Washed out, with grey blacks",
+            ColorTone::TealOrange => "Teal shadows and orange highlights",
+            ColorTone::Cyanotype => "Deep blue print on white",
+            ColorTone::Duotone => "Purple shadows to yellow highlights",
+            ColorTone::Phosphor => "Green, like an old monitor",
+        }
+    }
+
+    /// Maps one colour, with all values in 0..=1.
+    #[inline]
+    fn map(self, c: [f32; 3]) -> [f32; 3] {
+        let l = luma(c);
+        let muted = |keep: f32| c.map(|v| l + (v - l) * keep);
+        match self {
+            ColorTone::None => c,
+            ColorTone::Monochrome => [l; 3],
+            ColorTone::Inverted => c.map(|v| 1.0 - v),
+            ColorTone::Warm => [c[0].powf(0.82), c[1].powf(0.96), c[2].powf(1.25)],
+            ColorTone::Cool => [c[0].powf(1.25), c[1], c[2].powf(0.8)],
+            ColorTone::Vintage => {
+                let m = muted(0.65);
+                [0.07 + 0.90 * m[0], 0.05 + 0.86 * m[1], 0.11 + 0.66 * m[2]]
+            }
+            ColorTone::Sepia => ramp(l, [0.07, 0.04, 0.02], [0.58, 0.43, 0.29], [1.0, 0.95, 0.83]),
+            ColorTone::Faded => muted(0.7).map(|v| 0.13 + 0.77 * v),
+            ColorTone::TealOrange => {
+                let (teal, orange) = ([-0.14, 0.03, 0.10], [0.13, 0.02, -0.14]);
+                // Strongest in the midtones, so black and white stay neutral.
+                let k = 4.0 * l * (1.0 - l);
+                std::array::from_fn(|i| c[i] + k * (teal[i] + (orange[i] - teal[i]) * l))
+            }
+            ColorTone::Cyanotype => ramp(l, [0.02, 0.08, 0.20], [0.20, 0.45, 0.66], [0.94, 0.97, 0.98]),
+            ColorTone::Duotone => ramp(l, [0.15, 0.05, 0.32], [0.85, 0.27, 0.45], [1.0, 0.90, 0.55]),
+            ColorTone::Phosphor => ramp(l, [0.0, 0.04, 0.01], [0.10, 0.58, 0.24], [0.76, 1.0, 0.80]),
+        }
+    }
+}
+
+/// Colours a brightness of 0..=1 from `dark` through `mid` to `light`.
+#[inline]
+fn ramp(l: f32, dark: [f32; 3], mid: [f32; 3], light: [f32; 3]) -> [f32; 3] {
+    let (a, b, t) = if l < 0.5 { (dark, mid, l * 2.0) } else { (mid, light, l * 2.0 - 1.0) };
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+/// A ready-made look. It fills in the ordinary settings, which can then be fine-tuned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    Original,
+    Vivid,
+    Soft,
+    Hdr,
+    Portrait,
+    Landscape,
+    Cinematic,
+    Golden,
+    Moonlight,
+    Retro,
+    Noir,
+    Matte,
+}
+
+impl Style {
+    pub const ALL: [Style; 12] = [
+        Style::Original,
+        Style::Vivid,
+        Style::Soft,
+        Style::Hdr,
+        Style::Portrait,
+        Style::Landscape,
+        Style::Cinematic,
+        Style::Golden,
+        Style::Moonlight,
+        Style::Retro,
+        Style::Noir,
+        Style::Matte,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Style::Original => "Original",
+            Style::Vivid => "Vivid",
+            Style::Soft => "Soft",
+            Style::Hdr => "HDR",
+            Style::Portrait => "Portrait",
+            Style::Landscape => "Landscape",
+            Style::Cinematic => "Cinematic",
+            Style::Golden => "Golden",
+            Style::Moonlight => "Moonlight",
+            Style::Retro => "Retro",
+            Style::Noir => "Noir",
+            Style::Matte => "Matte",
+        }
+    }
+
+    /// `stage` with this look. Rotation, noise reduction and levels correct the photo itself, so
+    /// they are kept; everything that makes up a look is replaced.
+    pub fn applied_to(self, stage: &Stage) -> Stage {
+        let s = Stage {
+            rotate: stage.rotate,
+            flip_h: stage.flip_h,
+            flip_v: stage.flip_v,
+            denoise: stage.denoise,
+            denoise_color: stage.denoise_color,
+            denoise_detail: stage.denoise_detail,
+            black: stage.black,
+            white: stage.white,
+            gamma: stage.gamma,
+            ..Stage::default()
+        };
+        match self {
+            Style::Original => s,
+            Style::Vivid => Stage { contrast: 18.0, vibrance: 40.0, saturation: 8.0, clarity: 15.0, ..s },
+            Style::Soft => Stage { exposure: 0.1, contrast: -20.0, highlights: -10.0, shadows: 20.0, clarity: -35.0, ..s },
+            Style::Hdr => Stage { contrast: 10.0, highlights: -60.0, shadows: 60.0, vibrance: 25.0, clarity: 60.0, ..s },
+            Style::Portrait => {
+                Stage { exposure: 0.1, highlights: -15.0, shadows: 18.0, temperature: 8.0, vibrance: 10.0, clarity: -15.0, ..s }
+            }
+            Style::Landscape => {
+                Stage { contrast: 12.0, highlights: -25.0, temperature: -4.0, vibrance: 40.0, clarity: 30.0, sharpen: 40.0, ..s }
+            }
+            Style::Cinematic => {
+                Stage { contrast: 25.0, highlights: -20.0, saturation: -8.0, tone: ColorTone::TealOrange, tone_amount: 80.0, ..s }
+            }
+            Style::Golden => {
+                Stage { exposure: 0.15, shadows: 15.0, vibrance: 15.0, tone: ColorTone::Warm, tone_amount: 75.0, ..s }
+            }
+            Style::Moonlight => {
+                Stage { exposure: -0.6, contrast: 15.0, saturation: -30.0, tone: ColorTone::Cool, tone_amount: 85.0, ..s }
+            }
+            Style::Retro => Stage { contrast: 20.0, temperature: 6.0, tone: ColorTone::Vintage, tone_amount: 85.0, ..s },
+            Style::Noir => Stage { contrast: 60.0, shadows: -30.0, clarity: 35.0, tone: ColorTone::Monochrome, ..s },
+            Style::Matte => Stage { contrast: 12.0, vibrance: 10.0, tone: ColorTone::Faded, tone_amount: 75.0, ..s },
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stage {
     /// Quarter turns clockwise.
@@ -102,6 +299,10 @@ pub struct Stage {
 
     pub curves: Curves,
 
+    /// Colour filter and its strength, 0..=100.
+    pub tone: ColorTone,
+    pub tone_amount: f32,
+
     /// Local contrast, -100..=100.
     pub clarity: f32,
     /// Unsharp mask: amount in percent, radius in pixels, threshold in 8-bit levels.
@@ -132,6 +333,8 @@ impl Default for Stage {
             vibrance: 0.0,
             hue: 0.0,
             curves: Curves::default(),
+            tone: ColorTone::None,
+            tone_amount: 100.0,
             clarity: 0.0,
             sharpen: 0.0,
             sharpen_radius: 1.0,
@@ -163,6 +366,11 @@ impl Stage {
             || self.vibrance != 0.0
             || self.hue != 0.0
             || !self.curves.is_identity()
+            || self.has_filter()
+    }
+
+    pub fn has_filter(&self) -> bool {
+        self.tone != ColorTone::None && self.tone_amount > 0.0
     }
 
     fn has_pixels(&self) -> bool {
@@ -296,6 +504,8 @@ struct Tone {
     vibrance: f32,
     /// Master curve composed with each channel curve.
     curves: Option<[Lut; 3]>,
+    /// Colour filter and its strength, 0..=1.
+    filter: Option<(ColorTone, f32)>,
 }
 
 impl Tone {
@@ -350,6 +560,7 @@ impl Tone {
             saturation: s.saturation / 100.0,
             vibrance: s.vibrance / 100.0,
             curves,
+            filter: s.has_filter().then_some((s.tone, s.tone_amount / 100.0)),
         }
     }
 
@@ -375,6 +586,11 @@ impl Tone {
             }
             if let Some(lut) = &self.curves {
                 c = [lut[0].get(c[0]), lut[1].get(c[1]), lut[2].get(c[2])];
+            }
+            if let Some((tone, amount)) = self.filter {
+                let from = c.map(|v| v.clamp(0.0, 1.0));
+                let to = tone.map(from);
+                c = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * amount);
             }
             [*r, *g, *b] = c.map(|v| v.clamp(0.0, 1.0));
         });
@@ -748,6 +964,37 @@ mod tests {
         let out = s.apply(test_image(), 1.0);
         assert_eq!(out.dimensions(), (48, 64));
         assert_eq!(s.output_size(64, 48), (48, 64));
+    }
+
+    #[test]
+    fn color_tones() {
+        let img = test_image();
+        let with = |tone, tone_amount| Stage { tone, tone_amount, ..Stage::default() }.apply(img.clone(), 1.0);
+        assert!(with(ColorTone::Monochrome, 100.0).pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2]));
+        let inverted = with(ColorTone::Inverted, 100.0);
+        assert!(inverted.pixels().zip(img.pixels()).all(|(a, b)| (0..3).all(|i| (a.0[i] as i32 + b.0[i] as i32 - 255).abs() <= 1)));
+        for tone in ColorTone::ALL {
+            assert_eq!(with(tone, 0.0), img, "{tone:?} at zero strength");
+            assert_eq!(with(tone, 100.0) == img, tone == ColorTone::None, "{tone:?}");
+            // Every channel stays in range, so nothing is clipped flat.
+            for v in 0..=20 {
+                let c = tone.map([v as f32 / 20.0; 3]);
+                assert!(c.iter().all(|v| (-0.001..=1.001).contains(v)), "{tone:?} {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn styles_replace_each_other_and_keep_corrections() {
+        let mine = Stage { rotate: 1, denoise: 30.0, black: 0.1, saturation: 50.0, ..Stage::default() };
+        let base = Style::Original.applied_to(&mine);
+        assert_eq!(base, Stage { saturation: 0.0, ..mine.clone() });
+        for style in Style::ALL {
+            let styled = style.applied_to(&mine);
+            assert_eq!(styled == base, style == Style::Original, "{style:?}");
+            assert_eq!(Style::Original.applied_to(&styled), base, "{style:?}");
+            assert_eq!(style.applied_to(&Style::Noir.applied_to(&mine)), styled, "{style:?}");
+        }
     }
 
     #[test]
