@@ -139,6 +139,8 @@ struct Item {
     source: Option<Arc<RgbaImage>>,
     /// For images made from text, which have no file: how and what was generated.
     generated: Option<(Generate, Arc<RgbaImage>)>,
+    /// The working image that was last written to a file, if any.
+    saved: std::sync::Weak<RgbaImage>,
     /// Counts changes to the working image.
     revision: u64,
     /// The working image already includes a redraw, so upscaling doesn't redraw it again.
@@ -162,6 +164,7 @@ impl Item {
             overwrite: false,
             source: None,
             generated: None,
+            saved: Default::default(),
             revision: 0,
             redraw_applied: false,
             undo: Vec::new(),
@@ -175,6 +178,22 @@ impl Item {
             (s, _) => s.is_some(),
         }
     }
+
+    /// Whether removing this item would lose an image that exists only in memory: one made from
+    /// text, or one with applied steps.
+    fn unsaved(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| !std::ptr::eq(self.saved.as_ptr(), Arc::as_ptr(s)))
+    }
+
+    fn mark_saved(&mut self) {
+        self.saved = self.source.as_ref().map(Arc::downgrade).unwrap_or_default();
+    }
+}
+
+/// Something that would lose unsaved images, waiting for the user to confirm it.
+enum Discard {
+    Remove(Vec<usize>),
+    Close,
 }
 
 const MAX_UNDO: usize = 5;
@@ -437,6 +456,9 @@ pub struct App {
     generate: GenerateOptions,
     generate_job: Option<GenerateJob>,
     generate_error: Option<String>,
+    discard: Option<Discard>,
+    /// The user agreed to close without saving.
+    close_confirmed: bool,
     /// Finished redraws by item, reused by exports. In memory only.
     redraws: HashMap<usize, (RedrawKey, Result<Arc<RgbaImage>, String>)>,
     notice: Option<(String, Color32)>,
@@ -500,6 +522,8 @@ impl App {
             },
             generate_job: None,
             generate_error: None,
+            discard: None,
+            close_confirmed: false,
             redraws: HashMap::new(),
             notice: None,
             scanning: 0,
@@ -669,6 +693,7 @@ impl App {
         if let Some(item) = self.item_mut(id) {
             if finished {
                 item.overwrite = false;
+                item.mark_saved();
             }
             item.status = status;
         }
@@ -716,9 +741,74 @@ impl App {
         }
     }
 
-    fn remove(&mut self, keep: impl Fn(&Item) -> bool) {
+    /// Removes the items `which` picks, asking first if that would lose unsaved images.
+    fn remove(&mut self, which: impl Fn(&Item) -> bool) {
+        let running = self.job.as_ref().map(|j| j.ids.as_slice()).unwrap_or_default();
+        let picked: Vec<&Item> = self.items.iter().filter(|i| !running.contains(&i.id) && which(i)).collect();
+        let unsaved = picked.iter().any(|i| i.unsaved());
+        let ids = picked.iter().map(|i| i.id).collect();
+        if unsaved {
+            self.discard = Some(Discard::Remove(ids));
+        } else {
+            self.remove_ids(ids);
+        }
+    }
+
+    /// Holds back closing the window while there are unsaved images, and asks about discarding them.
+    fn confirm_discard(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed && self.items.iter().any(Item::unsaved) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.discard = Some(Discard::Close);
+        }
+        let Some(discard) = &self.discard else { return };
+        let closing = matches!(discard, Discard::Close);
+        let unsaved: Vec<&Item> = self
+            .items
+            .iter()
+            .filter(|i| i.unsaved() && if let Discard::Remove(ids) = discard { ids.contains(&i.id) } else { true })
+            .collect();
+        let title = match unsaved.len() {
+            1 => "Discard 1 unsaved image?".to_string(),
+            n => format!("Discard {n} unsaved images?"),
+        };
+        let mut names: Vec<&str> = unsaved.iter().take(4).map(|i| i.name.as_str()).collect();
+        let more = format!("and {} more", unsaved.len().saturating_sub(4));
+        if unsaved.len() > 4 {
+            names.push(&more);
+        }
+        let names = names.join("\n");
+        let (mut confirmed, mut cancelled) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("discard")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(RichText::new(title).strong().size(17.0));
+            ui.add_space(6.0);
+            ui.label("Generated images and applied changes are only in memory. Export or upscale them to keep them.");
+            ui.add_space(6.0);
+            ui.label(RichText::new(names).color(theme::muted()));
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                cancelled = ui.add(accent_button("Keep them", vec2(110.0, 32.0))).clicked();
+                let label = if closing { "Discard and close" } else { "Discard" };
+                confirmed = ui.add(egui::Button::new(RichText::new(label).color(theme::bad())).min_size(vec2(90.0, 32.0))).clicked();
+            });
+        });
+        if confirmed {
+            match self.discard.take() {
+                Some(Discard::Remove(ids)) => self.remove_ids(ids),
+                Some(Discard::Close) => {
+                    self.close_confirmed = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                None => {}
+            }
+        } else if cancelled || modal.should_close() {
+            self.discard = None;
+        }
+    }
+
+    fn remove_ids(&mut self, remove: Vec<usize>) {
         let running: HashSet<usize> = self.job.as_ref().map(|j| j.ids.iter().copied().collect()).unwrap_or_default();
-        self.items.retain(|i| running.contains(&i.id) || keep(i));
+        self.items.retain(|i| running.contains(&i.id) || !remove.contains(&i.id));
         self.known = self.items.iter().map(|i| i.path.clone()).collect();
         let ids: HashSet<usize> = self.items.iter().map(|i| i.id).collect();
         self.redraws.retain(|id, _| ids.contains(id));
@@ -797,6 +887,9 @@ impl App {
     fn finish_single(&mut self, id: usize, single: Single, cancelled: bool) {
         if let Some(item) = self.item_mut(id) {
             item.status = single.status;
+            if matches!(single.result, Some(Ok(Outcome::Saved(_)))) {
+                item.mark_saved();
+            }
         }
         self.notice = Some(match single.result {
             Some(Ok(Outcome::Saved(path))) => (format!("Saved {}", path.display()), theme::good()),
@@ -2014,11 +2107,11 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add_enabled(!self.items.is_empty(), egui::Button::new("Clear")).clicked() {
-                    self.remove(|_| false);
+                    self.remove(|_| true);
                 }
                 let finished = self.items.iter().any(|i| i.status.output().is_some());
                 if ui.add_enabled(finished, egui::Button::new("Clear done")).on_hover_text("Remove finished images from the queue").clicked() {
-                    self.remove(|i| i.status.output().is_none());
+                    self.remove(|i| i.status.output().is_some());
                 }
                 if self.scanning > 0 {
                     ui.add(egui::Spinner::new());
@@ -2102,7 +2195,7 @@ impl App {
                 RowAction::OpenOutput => item.status.output().map(open_path).unwrap_or(()),
                 RowAction::ShowFolder => item.status.output().and_then(Path::parent).map(open_path).unwrap_or(()),
                 RowAction::OpenInput => open_path(&item.path.clone()),
-                RowAction::Remove => self.remove(|i| i.id != id),
+                RowAction::Remove => self.remove(|i| i.id == id),
                 RowAction::CopyEdits => self.edit_clipboard = Some(self.edits_for(Some(id)).clone()),
                 RowAction::PasteEdits => {
                     if let Some(edits) = self.edit_clipboard.clone() {
@@ -2361,9 +2454,10 @@ impl eframe::App for App {
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Delete))
             && !ctx.egui_wants_keyboard_input()
+            && self.discard.is_none()
             && let Some(id) = self.selected
         {
-            self.remove(|i| i.id != id);
+            self.remove(|i| i.id == id);
         }
         self.sync_preview();
         self.sync_live();
@@ -2396,6 +2490,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin::same(14)))
             .show(ui, |ui| self.queue_panel(ui));
+        self.confirm_discard(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -2959,5 +3054,26 @@ fn fmt_secs(s: f32) -> String {
         format!("{}m {:02}s", (s / 60.0) as u32, (s % 60.0) as u32)
     } else {
         format!("{}h {:02}m", (s / 3600.0) as u32, ((s % 3600.0) / 60.0) as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsaved_follows_the_working_image() {
+        let image = || Arc::new(RgbaImage::new(2, 2));
+        let mut item = Item::new(0, "a.png".into());
+        assert!(!item.unsaved(), "a plain file is already on disk");
+        let first = image();
+        item.source = Some(first.clone());
+        assert!(item.unsaved());
+        item.mark_saved();
+        assert!(!item.unsaved());
+        item.source = Some(image());
+        assert!(item.unsaved(), "changed since it was saved");
+        item.source = Some(first);
+        assert!(!item.unsaved(), "undone back to the saved image");
     }
 }
