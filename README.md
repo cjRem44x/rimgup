@@ -123,7 +123,7 @@ rimgup --cli --generate "a red fox in fresh snow" --shape 16:9 --count 4 -o out/
 | `--shape`, `--count` | Shape (`1:1`, `3:2`, `16:9`, `2:3`, `9:16`) and number of images |
 | `--seed N` | The same seed and settings repeat a result |
 
-In this mode, missing engines and models are downloaded without asking.
+In this mode, missing engines and models are downloaded without asking. The exit code is 0 when everything worked and 1 if any file failed.
 
 ## Privacy
 

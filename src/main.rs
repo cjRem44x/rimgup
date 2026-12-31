@@ -8,7 +8,7 @@ mod spell;
 mod theme;
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Result, bail};
 
@@ -132,7 +132,7 @@ fn cli(args: &[String]) -> Result<()> {
     let flag = cancel.clone();
     on_terminate(move || {
         eprintln!("Stopping…");
-        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        flag.store(true, Ordering::Relaxed);
     });
     if (settings.redraw.enabled || generate.is_some()) && redraw::Flux::locate().is_none() {
         eprintln!("Downloading the image model ({:.1} GB) ...", redraw::download_bytes() as f64 / 1e9);
@@ -166,13 +166,24 @@ fn cli(args: &[String]) -> Result<()> {
             apply: false,
         })
         .collect();
+    let failed = AtomicUsize::new(0);
     pipeline::run(&engine, items, &settings, &cancel, &|ev| match ev {
         Event::Done { id, output, size, secs } => {
             println!("ok    {} -> {} ({}x{}, {secs:.1}s)", names[id], output.display(), size.0, size.1)
         }
         Event::Skipped { id, output } => println!("skip  {} ({} exists)", names[id], output.display()),
-        Event::Failed(id, e) => println!("FAIL  {}: {e}", names[id]),
+        Event::Failed(id, e) => {
+            failed.fetch_add(1, Ordering::Relaxed);
+            println!("FAIL  {}: {e}", names[id]);
+        }
         Event::Applied(..) | Event::Progress(..) | Event::Finished { .. } => {}
     });
-    Ok(())
+    // Reported as an error so scripts see a failing exit code.
+    if cancel.load(Ordering::Relaxed) {
+        bail!("cancelled");
+    }
+    match failed.into_inner() {
+        0 => Ok(()),
+        n => bail!("{n} of {} files failed", names.len()),
+    }
 }
