@@ -26,7 +26,7 @@ Written in Rust. No Python, CUDA or ROCm, no account and no cloud.
 
 ## Requirements
 
-- Linux on x86-64
+- 64-bit Linux on x86-64, with glibc 2.29 or newer (such as Ubuntu 20.04). Generate and Redraw need glibc 2.38 or newer (such as Ubuntu 24.04, Debian 13 or Fedora 39)
 - A GPU with a Vulkan driver (AMD, NVIDIA or Intel)
 - [Rust](https://rustup.rs) 1.95 or newer and a C compiler, to build it
 
@@ -38,7 +38,7 @@ Generate and Redraw use a larger model:
 | GPU memory | about 5–7 GB while working |
 | Speed | about 8 seconds per 1-megapixel image |
 
-These were measured on a Radeon RX 7800 XT with 16 GB. Other GPUs will differ. Upscaling needs far less.
+These were measured on a Radeon RX 7800 XT with 16 GB, the only card tested so far. Other GPUs will differ.
 
 ## Install
 
@@ -50,7 +50,9 @@ cd rimgup
 
 This builds rimgup and installs it to `~/.local`, with its icon and an app menu entry. Set `PREFIX` to install somewhere else. `./install.sh --uninstall` removes it again.
 
-To try it without installing, run `cargo run --release`.
+To try it without installing, run `cargo run --release`. Build it on the system you'll use it on, because a copy built on a newer distro may not start on an older one.
+
+Windows, macOS and ARM aren't supported yet.
 
 The upscaling engine and the image model aren't included. rimgup offers to download each one the first time you need it, and checks that the files are intact.
 
