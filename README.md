@@ -162,4 +162,6 @@ cargo run -- photo.jpg
 - [FLUX.2 Klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) by Black Forest Labs, run with [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp)
 - [egui](https://github.com/emilk/egui) for the interface
 
-Each model has its own licence. Check it before using results commercially.
+## License
+
+rimgup is released under the [MIT License](LICENSE). The engines and models it downloads have their own licences, so check those before using results commercially.
