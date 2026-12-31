@@ -4,6 +4,7 @@ mod app;
 mod engine;
 mod pipeline;
 mod redraw;
+mod spell;
 mod theme;
 
 use std::path::PathBuf;

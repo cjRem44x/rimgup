@@ -18,10 +18,12 @@ use crate::adjust::{self, Channel, ColorTone, Edits, Stage, Style};
 use crate::engine::{Engine, Model};
 use crate::pipeline::{self, AnimFormat, Event, IMAGE_EXTS, OutFormat, Settings, Smoothing, Step, WorkItem};
 use crate::redraw::{self, Flux, Generate, Mode, Shape};
+use crate::spell::{self, Speller};
 use crate::theme;
 
 const SETTINGS_KEY: &str = "settings";
 const THEME_KEY: &str = "theme";
+const WORDS_KEY: &str = "spelling_words";
 const THUMB: u32 = 96;
 
 pub fn run(initial: Vec<PathBuf>) -> eframe::Result {
@@ -505,6 +507,7 @@ pub struct App {
     generate_error: Option<String>,
     discard: Option<Discard>,
     looks: Looks,
+    speller: Speller,
     /// Close without asking about unsaved images: the user agreed, or a signal told us to quit.
     close_confirmed: Arc<AtomicBool>,
     /// Finished redraws by item, reused by exports. In memory only.
@@ -539,6 +542,9 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             ctx.request_repaint();
         });
+        let words = cc.storage.and_then(|s| eframe::get_value(s, WORDS_KEY)).unwrap_or_default();
+        let ctx = cc.egui_ctx.clone();
+        let speller = Speller::new(words, move || ctx.request_repaint());
         let mut preview = Preview::default();
         preview.reset(None);
         App {
@@ -575,6 +581,7 @@ impl App {
             generate_error: None,
             discard: None,
             looks: Looks::default(),
+            speller,
             close_confirmed,
             redraws: HashMap::new(),
             notice: None,
@@ -1546,12 +1553,8 @@ impl App {
             let busy = self.job.is_some() || self.model_busy();
             let options = &mut self.generate;
             ui.add_enabled_ui(!busy, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut options.spec.prompt)
-                        .desired_rows(6)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("A photo of a red fox in fresh snow at sunrise, soft golden light"),
-                );
+                let example = "A photo of a red fox in fresh snow at sunrise, soft golden light";
+                prompt_box(ui, &mut self.speller, &mut options.spec.prompt, 6, example);
                 section(ui, "SHAPE");
                 ui.horizontal(|ui| {
                     let w = (ui.available_width() - 32.0) / 5.0;
@@ -1639,12 +1642,8 @@ impl App {
                         }
                         Mode::Edit => {
                             hint(ui, "Describe the change.");
-                            ui.add(
-                                egui::TextEdit::multiline(&mut opts.prompt)
-                                    .desired_rows(4)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("Make it golden hour. Keep everything else the same."),
-                            );
+                            let example = "Make it golden hour. Keep everything else the same.";
+                            prompt_box(ui, &mut self.speller, &mut opts.prompt, 4, example);
                         }
                     }
                     section(ui, "VARIATION");
@@ -2578,6 +2577,7 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings);
         eframe::set_value(storage, THEME_KEY, &theme::active());
+        eframe::set_value(storage, WORDS_KEY, &self.speller.custom);
     }
 
     /// Stops the engine and waits for the worker so the GPU, VRAM and temp files are released
@@ -2755,6 +2755,89 @@ fn slider(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::RangeInc
         ui.spacing_mut().slider_width = (ui.available_width() - 74.0).max(40.0);
         ui.add(egui::Slider::new(v, range).fixed_decimals(decimals).suffix(suffix));
     });
+}
+
+/// A text box that highlights misspelled words. Corrections are listed below it and in a
+/// right-click menu on each word.
+fn prompt_box(ui: &mut egui::Ui, speller: &mut Speller, text: &mut String, rows: usize, example: &str) {
+    let output = egui::TextEdit::multiline(text).desired_rows(rows).desired_width(f32::INFINITY).hint_text(example).show(ui);
+    let response = &output.response.response;
+    let cursor = output.cursor_range.filter(|_| response.has_focus()).map(|c| c.primary.index.0);
+    let mistakes = speller.check(text, cursor);
+
+    let painter = ui.painter().with_clip_rect(output.text_clip_rect);
+    let at = |i: usize, prefer_next_row: bool| {
+        let cursor = egui::text::CCursor { index: i.into(), prefer_next_row };
+        output.galley.pos_from_cursor(cursor).translate(output.galley_pos.to_vec2())
+    };
+    for m in &mistakes {
+        let (start, end) = (at(m.chars.start, true), at(m.chars.end, false));
+        // A word too long for one line is only marked on its first.
+        let right = if end.top() > start.top() { output.text_clip_rect.right() } else { end.left() };
+        let rect = Rect::from_min_max(start.min, pos2(right, start.bottom()));
+        painter.rect_filled(rect.expand2(vec2(1.0, 0.0)), 2.0, theme::bad().gamma_multiply(0.28));
+        painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.5, theme::bad()));
+    }
+
+    if response.secondary_clicked() {
+        let index = response.interact_pointer_pos().map(|p| output.galley.cursor_from_pos(p - output.galley_pos).index.0);
+        speller.menu = index.and_then(|i| mistakes.iter().find(|m| (m.chars.start..=m.chars.end).contains(&i)).cloned());
+    }
+    // The text may have changed since the menu was opened.
+    let mut changed = false;
+    if let Some(m) = speller.menu.clone().filter(|m| mistakes.contains(m)) {
+        response.context_menu(|ui| {
+            for s in &m.suggestions {
+                if ui.button(RichText::new(s).strong()).clicked() {
+                    text.replace_range(m.range.clone(), s);
+                    changed = true;
+                }
+            }
+            if m.suggestions.is_empty() {
+                hint(ui, "No suggestions");
+            }
+            ui.separator();
+            if ui.button(format!("Add \"{}\" to dictionary", m.word)).clicked() {
+                speller.add_word(&m.word);
+                changed = true;
+            }
+        });
+        if !response.context_menu_opened() {
+            speller.menu = None;
+        }
+    }
+    if changed {
+        return;
+    }
+
+    let fixable: Vec<_> = mistakes.iter().filter_map(|m| Some((m, m.sure_fix()?))).collect();
+    if !fixable.is_empty() {
+        let mut fix = None;
+        let mut all = false;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.spacing_mut().interact_size.y = 22.0;
+            ui.horizontal_wrapped(|ui| {
+                for (m, best) in fixable.iter().take(4) {
+                    let label = format!("{} → {best}", m.word);
+                    let button = ui.add(egui::Button::new(RichText::new(label).size(12.5)).min_size(vec2(0.0, 22.0)).small()).on_hover_text("Correct this word. Right-click it in the text for more options.");
+                    if button.clicked() {
+                        fix = Some((m.range.clone(), best.to_string()));
+                    }
+                }
+                if fixable.len() > 1 {
+                    all = ui.add(egui::Button::new(RichText::new("Fix all").size(12.5).strong()).min_size(vec2(0.0, 22.0)).small()).on_hover_text("Possible names are left alone.").clicked();
+                }
+            });
+        });
+        if all {
+            spell::fix_all(text, &mistakes);
+        } else if let Some((range, word)) = fix {
+            text.replace_range(range, &word);
+        }
+    } else if speller.unavailable() {
+        hint(ui, "Install a Hunspell dictionary, such as hunspell-en_us, to check spelling.");
+    }
 }
 
 /// A grid of labelled thumbnails. Returns the index of the one that was clicked.
